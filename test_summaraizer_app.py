@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import ai_backend
 from summaraizer_app import (
+    AppSettings,
+    AppSettingsStore,
     COLORS,
     Compilation,
     CompilationStore,
@@ -127,6 +129,32 @@ class LocalAIBackendTests(unittest.TestCase):
         self.assertEqual(captured["device_map"], "auto")
         self.assertNotIn("device", captured)
 
+    def test_capacity_modes_force_small_and_large_text_models(self) -> None:
+        torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            float16="float16",
+            float32="float32",
+        )
+        for capacity, expected_model in (
+            ("Performance", ai_backend.CPU_TEXT_MODEL),
+            ("Quality", ai_backend.TEXT_MODEL),
+        ):
+            captured: dict[str, object] = {}
+
+            def pipeline(task: str, **kwargs: object) -> str:
+                captured.update(task=task, **kwargs)
+                return "forced-generator"
+
+            with self.subTest(capacity=capacity), patch.object(
+                ai_backend, "_generator", None
+            ), patch.object(
+                ai_backend, "_load_runtime", return_value=(torch, pipeline)
+            ):
+                ai_backend._get_generator(model_capacity=capacity)
+
+            self.assertEqual(captured["model"], expected_model)
+            self.assertEqual(captured["device"], -1)
+
     def test_cpu_transcriber_selects_small_whisper_model(self) -> None:
         captured: dict[str, object] = {}
         torch = types.SimpleNamespace(
@@ -171,6 +199,32 @@ class LocalAIBackendTests(unittest.TestCase):
 
         self.assertEqual(captured["model"], ai_backend.CPU_TRANSCRIPTION_MODEL)
         self.assertEqual(captured["device"], 0)
+
+    def test_capacity_modes_force_whisper_model_sizes(self) -> None:
+        torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            float16="float16",
+            float32="float32",
+        )
+        for capacity, expected_model in (
+            ("Performance", ai_backend.CPU_TRANSCRIPTION_MODEL),
+            ("Quality", ai_backend.TRANSCRIPTION_MODEL),
+        ):
+            captured: dict[str, object] = {}
+
+            def pipeline(task: str, **kwargs: object) -> str:
+                captured.update(task=task, **kwargs)
+                return "forced-transcriber"
+
+            with self.subTest(capacity=capacity), patch.object(
+                ai_backend, "_transcriber", None
+            ), patch.object(
+                ai_backend, "_load_runtime", return_value=(torch, pipeline)
+            ):
+                ai_backend._get_transcriber(model_capacity=capacity)
+
+            self.assertEqual(captured["model"], expected_model)
+            self.assertEqual(captured["device"], -1)
 
     def test_reads_text_documents_and_rejects_blank_documents(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -575,6 +629,20 @@ class LocalAIBackendTests(unittest.TestCase):
         )
         self.assertFalse(generate.call_args.kwargs["enable_thinking"])
 
+    def test_medium_and_long_summaries_expand_context_and_output_limits(self) -> None:
+        source = "B" * 40000
+        expected = {"Medium": (24000, 400), "Long": (36000, 800)}
+        for length, (input_limit, token_limit) in expected.items():
+            with self.subTest(length=length), patch.object(
+                ai_backend, "_generate", return_value="Generated summary."
+            ) as generate:
+                ai_backend.summarize_text(source, summary_length=length)
+
+            prompt = generate.call_args.args[0]
+            self.assertIn(source[:input_limit], prompt[1]["content"])
+            self.assertIn("Remaining source text omitted", prompt[1]["content"])
+            self.assertEqual(generate.call_args.kwargs["max_new_tokens"], token_limit)
+
     def test_transcription_formats_local_model_segments_with_timestamps(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "audio.wav"
@@ -591,15 +659,19 @@ class LocalAIBackendTests(unittest.TestCase):
                 ai_backend,
                 "_get_transcriber",
                 return_value=recognize,
-            ), patch.dict(sys.modules, {"librosa": librosa}):
+            ) as get_transcriber, patch.dict(sys.modules, {"librosa": librosa}):
                 self.assertEqual(
                     ai_backend.transcribe_audio(
                         path,
                         on_progress=progress.append,
                         on_chunk=streamed.append,
+                        model_capacity="Performance",
                     ),
                     "[0:00] Hello world",
                 )
+            get_transcriber.assert_called_once_with(
+                progress.append, "Performance"
+            )
             self.assertEqual(streamed, ["[0:00] Hello world\n"])
             self.assertIn("Transcribing audio segment 1 of 1…", progress)
 
@@ -725,6 +797,29 @@ class CompilationStoreTests(unittest.TestCase):
                 CompilationStore(path).load()
 
 
+class AppSettingsStoreTests(unittest.TestCase):
+    def test_settings_are_saved_and_loaded_with_defaults_for_missing_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = AppSettingsStore(Path(directory) / "settings.json")
+            self.assertEqual(store.load(), AppSettings())
+
+            settings = AppSettings(
+                model_capacity="Quality",
+                summary_length="Long",
+                auto_generate=False,
+                auto_transcribe=True,
+            )
+            store.save(settings)
+            self.assertEqual(store.load(), settings)
+
+    def test_invalid_saved_settings_are_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text('{"model_capacity": "Invalid"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unknown model capacity"):
+                AppSettingsStore(path).load()
+
+
 class GuiIntuitionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -732,14 +827,26 @@ class GuiIntuitionTests(unittest.TestCase):
         self.root.withdraw()
         self.store = CompilationStore(Path(self.temp_dir.name) / "compilations.json")
         self.app = SummaraizerApp(self.root, self.store)
+        self.transcription_calls: list[tuple[str, str]] = []
+        self.summary_calls: list[tuple[str, str, str]] = []
 
-        def fake_transcribe(path, on_progress=None, on_chunk=None):
+        def fake_transcribe(
+            path, on_progress=None, on_chunk=None, model_capacity="Auto"
+        ):
+            self.transcription_calls.append((str(path), model_capacity))
             transcript = f"Transcript for {Path(path).name}"
             if on_chunk:
                 on_chunk(transcript + "\n")
             return transcript
 
-        def fake_summarize(path, on_progress=None, on_chunk=None):
+        def fake_summarize(
+            path,
+            on_progress=None,
+            on_chunk=None,
+            summary_length="Short",
+            model_capacity="Auto",
+        ):
+            self.summary_calls.append((str(path), summary_length, model_capacity))
             summary = f"Local summary for {Path(path).name}. " * 4
             if on_chunk:
                 on_chunk(summary)
@@ -884,6 +991,83 @@ class GuiIntuitionTests(unittest.TestCase):
             "User edited transcription",
         )
         self.assertEqual(self.app.active_page, "viewer")
+
+    def test_automatic_transcription_runs_once_for_an_empty_audio_file(self) -> None:
+        audio_path = Path(self.temp_dir.name) / "automatic.wav"
+        audio_path.write_text("audio bytes", encoding="utf-8")
+        resolved = str(audio_path.resolve())
+        self.compilation.files.append(resolved)
+        self.app._set_auto_transcribe(True)
+        self.app._set_model_capacity("Performance")
+
+        self.app.show_page("transcription")
+
+        self.assertEqual(self.transcription_calls, [(resolved, "Performance")])
+        self.assertEqual(
+            self.app.transcription_drafts[resolved],
+            "Transcript for automatic.wav",
+        )
+        self.app.show_page("transcription")
+        self.assertEqual(len(self.transcription_calls), 1)
+
+    def test_settings_control_summary_auto_run_and_generation_options(self) -> None:
+        source = Path(self.temp_dir.name) / "settings.txt"
+        source.write_text("Summary source.", encoding="utf-8")
+        resolved = str(source.resolve())
+        self.compilation.files = [resolved]
+        self.app._set_auto_generate(False)
+        self.app._set_summary_length("Long")
+        self.app._set_model_capacity("Quality")
+
+        self.app.show_page("summary")
+        self.assertEqual(self.summary_calls, [])
+        self.app._generate_summary(resolved)
+
+        self.assertEqual(self.summary_calls, [(resolved, "Long", "Quality")])
+        self.assertEqual(
+            self.app.settings_store.load(),
+            AppSettings(
+                model_capacity="Quality",
+                summary_length="Long",
+                auto_generate=False,
+            ),
+        )
+        self.app.show_page("settings")
+        self.assertEqual(self.app.active_page, "settings")
+        self.assertEqual(
+            self.app.sidebar_settings_button.cget("fg_color"),
+            COLORS["sidebar_active"],
+        )
+        widgets = [self.app.page_container]
+        menus: list[ctk.CTkOptionMenu] = []
+        switches: dict[str, ctk.CTkSwitch] = {}
+        while widgets:
+            widget = widgets.pop()
+            if isinstance(widget, ctk.CTkOptionMenu):
+                menus.append(widget)
+            elif isinstance(widget, ctk.CTkSwitch):
+                switches[str(widget.cget("text"))] = widget
+            widgets.extend(widget.winfo_children())
+        menu_values = {tuple(menu.cget("values")) for menu in menus}
+        self.assertEqual(
+            menu_values,
+            {
+                ("Performance", "Quality", "Auto"),
+                ("Short", "Medium", "Long"),
+            },
+        )
+        self.assertEqual(
+            switches[
+                "Generate summaries automatically when opening Summary"
+            ].get(),
+            0,
+        )
+        self.assertEqual(
+            switches[
+                "Transcribe audio automatically when opening Transcription"
+            ].get(),
+            0,
+        )
 
     def test_split_screen_and_summary_buttons_flow(self) -> None:
         f1 = Path(self.temp_dir.name) / "file1.txt"

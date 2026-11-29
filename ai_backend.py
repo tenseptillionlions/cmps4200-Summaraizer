@@ -26,11 +26,42 @@ GPU_SMALL_TEXT_MODEL_MIN_FREE_GIB = 2
 GPU_TRANSCRIPTION_MODEL_MIN_FREE_GIB = 3
 GPU_SMALL_TRANSCRIPTION_MODEL_MIN_FREE_GIB = 1
 
+MODEL_CAPACITIES = ("Performance", "Quality", "Auto")
+SUMMARY_LENGTHS = ("Short", "Medium", "Long")
+SUMMARY_PROFILES = {
+    "Short": {
+        "input_max_chars": SUMMARY_INPUT_MAX_CHARS,
+        "max_new_tokens": SUMMARY_MAX_NEW_TOKENS,
+        "instructions": (
+            "exactly one concise paragraph of 4-5 short sentences, about 40-70 "
+            "words total. Prioritize quick readability"
+        ),
+    },
+    "Medium": {
+        "input_max_chars": 24000,
+        "max_new_tokens": 400,
+        "instructions": (
+            "one clear paragraph of 6-8 sentences, about 100-150 words total. "
+            "Explain the main points and their important supporting details"
+        ),
+    },
+    "Long": {
+        "input_max_chars": 36000,
+        "max_new_tokens": 800,
+        "instructions": (
+            "a detailed summary of 2-3 paragraphs, about 250-350 words total. "
+            "Cover the central ideas, supporting evidence, and important nuance"
+        ),
+    },
+}
+
 ProgressCallback = Callable[[str], None]
 TextCallback = Callable[[str], None]
 
 _transcriber: Any = None
+_transcriber_capacity: str | None = None
 _generator: Any = None
+_generator_capacity: str | None = None
 _transcriber_lock = Lock()
 _generator_lock = Lock()
 
@@ -115,9 +146,19 @@ def _cuda_free_memory_gib(torch: Any) -> float:
     return free_bytes / (1024**3)
 
 
-def _get_transcriber(on_progress: ProgressCallback | None = None) -> Any:
-    global _transcriber
+def _get_transcriber(
+    on_progress: ProgressCallback | None = None,
+    model_capacity: str = "Auto",
+) -> Any:
+    global _transcriber, _transcriber_capacity
+    if model_capacity not in MODEL_CAPACITIES:
+        raise ValueError(f"Unknown model capacity: {model_capacity}")
     with _transcriber_lock:
+        if _transcriber is not None and _transcriber_capacity == model_capacity:
+            return _transcriber
+        if _transcriber is not None:
+            _transcriber = None
+            _transcriber_capacity = None
         if _transcriber is None:
             torch, pipeline = _load_runtime(on_progress)
             if on_progress is not None:
@@ -125,12 +166,21 @@ def _get_transcriber(on_progress: ProgressCallback | None = None) -> Any:
                     "Loading Whisper medium locally. First use may download model files."
                 )
             free_gpu_gib = _cuda_free_memory_gib(torch)
-            use_cuda = free_gpu_gib >= GPU_SMALL_TRANSCRIPTION_MODEL_MIN_FREE_GIB
-            use_medium_model = free_gpu_gib >= GPU_TRANSCRIPTION_MODEL_MIN_FREE_GIB
-            model_name = (
-                TRANSCRIPTION_MODEL
-                if use_medium_model
-                else CPU_TRANSCRIPTION_MODEL
+            has_cuda = torch.cuda.is_available()
+            if model_capacity == "Performance":
+                model_name = CPU_TRANSCRIPTION_MODEL
+            elif model_capacity == "Quality":
+                model_name = TRANSCRIPTION_MODEL
+            else:
+                model_name = (
+                    TRANSCRIPTION_MODEL
+                    if free_gpu_gib >= GPU_TRANSCRIPTION_MODEL_MIN_FREE_GIB
+                    else CPU_TRANSCRIPTION_MODEL
+                )
+            use_cuda = has_cuda and free_gpu_gib >= (
+                GPU_TRANSCRIPTION_MODEL_MIN_FREE_GIB
+                if model_name == TRANSCRIPTION_MODEL
+                else GPU_SMALL_TRANSCRIPTION_MODEL_MIN_FREE_GIB
             )
             if on_progress is not None:
                 on_progress(
@@ -145,14 +195,25 @@ def _get_transcriber(on_progress: ProgressCallback | None = None) -> Any:
                 device=0 if use_cuda else -1,
                 chunk_length_s=30,
             )
+            _transcriber_capacity = model_capacity
             if on_progress is not None:
                 on_progress("Whisper is ready.")
     return _transcriber
 
 
-def _get_generator(on_progress: ProgressCallback | None = None) -> Any:
-    global _generator
+def _get_generator(
+    on_progress: ProgressCallback | None = None,
+    model_capacity: str = "Auto",
+) -> Any:
+    global _generator, _generator_capacity
+    if model_capacity not in MODEL_CAPACITIES:
+        raise ValueError(f"Unknown model capacity: {model_capacity}")
     with _generator_lock:
+        if _generator is not None and _generator_capacity == model_capacity:
+            return _generator
+        if _generator is not None:
+            _generator = None
+            _generator_capacity = None
         if _generator is None:
             torch, pipeline = _load_runtime(on_progress)
             if on_progress is not None:
@@ -160,17 +221,23 @@ def _get_generator(on_progress: ProgressCallback | None = None) -> Any:
                     "Loading Qwen 3 locally. First use may download model files."
                 )
             free_gpu_gib = _cuda_free_memory_gib(torch)
-            use_large_model = free_gpu_gib >= GPU_TEXT_MODEL_MIN_FREE_GIB
-            use_small_gpu_model = (
-                not use_large_model
-                and free_gpu_gib >= GPU_SMALL_TEXT_MODEL_MIN_FREE_GIB
+            has_cuda = torch.cuda.is_available()
+            if model_capacity == "Quality":
+                model_name = TEXT_MODEL
+            elif model_capacity == "Performance":
+                model_name = CPU_TEXT_MODEL
+            else:
+                model_name = (
+                    TEXT_MODEL
+                    if free_gpu_gib >= GPU_TEXT_MODEL_MIN_FREE_GIB
+                    else CPU_TEXT_MODEL
+                )
+            use_large_model = model_name == TEXT_MODEL
+            use_cuda = has_cuda and (
+                use_large_model
+                or free_gpu_gib >= GPU_SMALL_TEXT_MODEL_MIN_FREE_GIB
             )
-            use_cuda = use_large_model or use_small_gpu_model
-            model_name = (
-                TEXT_MODEL
-                if use_large_model
-                else CPU_TEXT_MODEL
-            )
+            use_small_gpu_model = not use_large_model and use_cuda
             if on_progress is not None:
                 on_progress(
                     f"Loading {model_name} on GPU…"
@@ -181,7 +248,7 @@ def _get_generator(on_progress: ProgressCallback | None = None) -> Any:
                 "model": model_name,
                 "torch_dtype": torch.float16 if use_cuda else torch.float32,
             }
-            if use_large_model:
+            if use_large_model and use_cuda:
                 pipeline_options["device_map"] = "auto"
             elif use_small_gpu_model:
                 pipeline_options["device"] = 0
@@ -190,6 +257,7 @@ def _get_generator(on_progress: ProgressCallback | None = None) -> Any:
                 # can put every weight on disk on memory-constrained systems.
                 pipeline_options["device"] = -1
             _generator = pipeline("text-generation", **pipeline_options)
+            _generator_capacity = model_capacity
             if on_progress is not None:
                 on_progress("Qwen 3 is ready.")
     return _generator
@@ -295,10 +363,11 @@ def _generate(
     on_progress: ProgressCallback | None = None,
     on_chunk: TextCallback | None = None,
     enable_thinking: bool = True,
+    model_capacity: str = "Auto",
 ) -> str:
     if on_progress is not None:
         on_progress("Preparing the response…")
-    generator = _get_generator(on_progress)
+    generator = _get_generator(on_progress, model_capacity)
     if on_progress is not None:
         on_progress("Generating response…")
 
@@ -372,6 +441,7 @@ def transcribe_audio(
     path: str | Path,
     on_progress: ProgressCallback | None = None,
     on_chunk: TextCallback | None = None,
+    model_capacity: str = "Auto",
 ) -> str:
     """Transcribe local audio and emit each completed segment as it is recognized."""
     target = Path(path)
@@ -389,7 +459,7 @@ def transcribe_audio(
     audio, sample_rate = librosa.load(str(target), sr=16000, mono=True)
     if len(audio) == 0:
         raise ValueError("No speech could be transcribed from this audio file.")
-    recognizer = _get_transcriber(on_progress)
+    recognizer = _get_transcriber(on_progress, model_capacity)
     samples_per_chunk = TRANSCRIPTION_CHUNK_SECONDS * sample_rate
     chunk_count = (len(audio) + samples_per_chunk - 1) // samples_per_chunk
     segments: list[str] = []
@@ -420,20 +490,25 @@ def summarize_text(
     title: str = "document",
     on_progress: ProgressCallback | None = None,
     on_chunk: TextCallback | None = None,
+    summary_length: str = "Short",
+    model_capacity: str = "Auto",
 ) -> str:
     """Generate a concise, source-grounded summary with the local language model."""
     if not text.strip():
         raise ValueError("There is no readable text to summarize.")
-    source_excerpt = text[:SUMMARY_INPUT_MAX_CHARS]
-    if len(text) > SUMMARY_INPUT_MAX_CHARS:
+    if summary_length not in SUMMARY_PROFILES:
+        raise ValueError(f"Unknown summary length: {summary_length}")
+    profile = SUMMARY_PROFILES[summary_length]
+    input_max_chars = int(profile["input_max_chars"])
+    source_excerpt = text[:input_max_chars]
+    if len(text) > input_max_chars:
         source_excerpt += "\n[Remaining source text omitted to keep generation fast.]"
     messages = [
         {
             "role": "system",
             "content": (
-                "Summarize the supplied file in exactly one concise paragraph "
-                "of 4-5 short sentences, about 40-70 words total. Prioritize "
-                "quick readability: use plain language, direct wording, and "
+                "Summarize the supplied file in "
+                f"{profile['instructions']}. Use plain language, direct wording, and "
                 "only the most important points. Do not use a heading, bullets, "
                 "preamble, or reasoning. Never invent facts or add information "
                 "absent from the source."
@@ -446,10 +521,11 @@ def summarize_text(
     ]
     return _generate(
         messages,
-        max_new_tokens=SUMMARY_MAX_NEW_TOKENS,
+        max_new_tokens=int(profile["max_new_tokens"]),
         on_progress=on_progress,
         on_chunk=on_chunk,
         enable_thinking=False,
+        model_capacity=model_capacity,
     )
 
 
@@ -457,6 +533,8 @@ def summarize_document(
     path: str | Path,
     on_progress: ProgressCallback | None = None,
     on_chunk: TextCallback | None = None,
+    summary_length: str = "Short",
+    model_capacity: str = "Auto",
 ) -> str:
     target = Path(path)
     if on_progress is not None:
@@ -466,6 +544,8 @@ def summarize_document(
         target.name,
         on_progress=on_progress,
         on_chunk=on_chunk,
+        summary_length=summary_length,
+        model_capacity=model_capacity,
     )
 
 
@@ -1078,6 +1158,7 @@ def answer_question(
     on_progress: ProgressCallback | None = None,
     on_chunk: TextCallback | None = None,
     history: Sequence[tuple[str, str]] | None = None,
+    model_capacity: str = "Auto",
 ) -> str:
     """Answer a compilation question using only the supplied local file context."""
     if not question.strip():
@@ -1134,4 +1215,5 @@ def answer_question(
         on_progress=on_progress,
         on_chunk=on_chunk,
         enable_thinking=False,
+        model_capacity=model_capacity,
     )

@@ -16,7 +16,8 @@ python summaraizer_app.py
 ```
 
 Run the GUI through `summaraizer_app.py`. AI features are implemented in
-`ai_backend.py` and select models on first use based on available hardware.
+`ai_backend.py` and select models on first use based on the saved capacity
+setting and available hardware.
 Devices with sufficient free VRAM use `openai/whisper-medium` and
 `Qwen/Qwen3-4B-Instruct-2507`; devices with less VRAM use the smaller Whisper
 and Qwen3-0.6B models on GPU when they fit, or run those small models entirely
@@ -26,15 +27,22 @@ cached locally the first time each model is needed, so first use requires an
 internet connection and can take time. The 4B Qwen model may require Hugging
 Face access approval depending on its availability.
 
-The larger CUDA models are memory-intensive. CPU-specific models are smaller to
-avoid slow disk offloading. MP3 transcription also requires FFmpeg to be
-installed and available on `PATH`.
+The larger CUDA models are memory-intensive, and forcing Quality can require
+substantially more system memory or VRAM than Performance. CPU-specific models
+are smaller to avoid slow disk offloading. MP3 transcription also requires
+FFmpeg to be installed and available on `PATH`.
 
 The interface combines Tkinter's native event loop with a CustomTkinter
 navigation sidebar, buttons, cards, and editors, plus a Pillow-rendered
 empty-state illustration. Audio playback supports the common formats accepted
 by pygame. The sidebar provides persistent workflow navigation and compilation
-switching; scrollbars appear only when their content needs scrolling.
+switching, with a Settings screen at the bottom; scrollbars appear only when
+their content needs scrolling. Settings are saved in
+`~/.summaraizer/settings.json`. AI capacity can be set to Performance (the
+smaller text and transcription models), Quality (the larger models), or Auto
+(the existing hardware-based selection). Automatic summary generation is on by
+default; automatic transcription is off by default. Both can be toggled in
+Settings.
 Compilation names, file paths, transcriptions, and summaries are saved
 locally in `~/.summaraizer/compilations.json`. Finalized compilations also save
 `Summary.txt` under their app data folder, and the viewer displays its contents.
@@ -49,21 +57,24 @@ so drops from File Explorer work across the viewer surface; the drop area also
 opens the file picker when clicked.
 
 Adding audio opens the transcription screen. Choose "Transcribe" to run Whisper
-locally. The app shows model-loading and segment progress as recognized
+locally, or enable automatic transcription in Settings to begin when opening
+the screen. The app shows model-loading and segment progress as recognized
 transcription appears in the editor. The result is directly editable, and "Save
 Edits" writes a sibling file such as `recording-transcript.txt`. Cancel
 discards unsaved transcription changes.
 
 Only `.txt` and `.pdf` files, including saved transcripts, appear in summary
-generation. The selected file's local summary starts generating when the summary
-screen opens, with model-loading status and generated text streaming into the
-editor; summaries can also be regenerated on demand. PDFs are read locally for
-their text content. During summary review, a split-screen format allows
+generation. By default, the selected file's local summary starts generating
+when the summary screen opens, with model-loading status and generated text
+streaming into the editor. Automatic generation can be disabled in Settings;
+summaries can also be generated on demand. PDFs are read locally for their text
+content. During summary review, a split-screen format allows
 comparing the source document with the generated summary side by side.
-Summary Generation uses one concise paragraph of 4–5 short sentences, in plain
-language for quick readability, with any selected model. It limits output to
-200 tokens and caps long source text at 12,000 characters to reduce generation
-time.
+Summary Generation supports Short, Medium, and Long output. Short preserves the
+existing concise paragraph of 4–5 short sentences, with a 200-token maximum and
+a 12,000-character source cap. Medium and Long request progressively more
+context and allow up to 400 and 800 generated tokens, respectively; their
+source caps are 24,000 and 36,000 characters.
 The primary button advances with "Next File"; when reaching the final file in the
 compilation, the "Save" button is removed and the primary button turns into
 "Finalize" to aggregate and complete the compilation summary. Transcripts and
