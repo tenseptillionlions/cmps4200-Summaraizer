@@ -32,9 +32,11 @@ from tkinter import (
     filedialog,
     messagebox,
 )
-from typing import Callable
+from typing import Callable, Literal
 
 from ai_backend import (
+    MODEL_CAPACITIES,
+    SUMMARY_LENGTHS,
     answer_question,
     read_document_text,
     summarize_document,
@@ -44,6 +46,9 @@ from ai_backend import (
 
 APP_NAME = "Summaraizer"
 DATA_PATH = Path.home() / ".summaraizer" / "compilations.json"
+
+ModelCapacity = Literal["Performance", "Quality", "Auto"]
+SummaryLength = Literal["Short", "Medium", "Long"]
 
 DOCUMENT_TYPES = {".pdf": "PDF", ".txt": "Text"}
 AUDIO_TYPES = {".mp3": "Audio", ".wav": "Audio"}
@@ -167,6 +172,68 @@ class CompilationStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(compilation.master_summary, encoding="utf-8")
         return path
+
+
+@dataclass
+class AppSettings:
+    model_capacity: ModelCapacity = "Auto"
+    summary_length: SummaryLength = "Short"
+    auto_generate: bool = True
+    auto_transcribe: bool = False
+
+    @classmethod
+    def from_dict(cls, data: object) -> AppSettings:
+        if not isinstance(data, dict):
+            raise ValueError("Settings data must be a JSON object.")
+        model_capacity = data.get("model_capacity", "Auto")
+        summary_length = data.get("summary_length", "Short")
+        auto_generate = data.get("auto_generate", True)
+        auto_transcribe = data.get("auto_transcribe", False)
+        if model_capacity not in MODEL_CAPACITIES:
+            raise ValueError(f"Unknown model capacity in settings: {model_capacity}")
+        if summary_length not in SUMMARY_LENGTHS:
+            raise ValueError(f"Unknown summary length in settings: {summary_length}")
+        if not isinstance(auto_generate, bool) or not isinstance(auto_transcribe, bool):
+            raise ValueError(
+                "Automatic generation and transcription settings must be booleans."
+            )
+        return cls(
+            model_capacity=model_capacity,
+            summary_length=summary_length,
+            auto_generate=auto_generate,
+            auto_transcribe=auto_transcribe,
+        )
+
+
+class AppSettingsStore:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> AppSettings:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return AppSettings()
+        return AppSettings.from_dict(data)
+
+    def save(self, settings: AppSettings) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        serialized = json.dumps(asdict(settings), indent=2)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=self.path.parent,
+                delete=False,
+                suffix=".tmp",
+            ) as temporary_file:
+                temporary_file.write(serialized)
+                temporary_path = Path(temporary_file.name)
+            os.replace(temporary_path, self.path)
+        finally:
+            if temporary_path is not None and temporary_path.exists():
+                temporary_path.unlink()
 
 
 def classify_file(path: str | Path) -> str | None:
@@ -300,6 +367,10 @@ class SummaraizerApp:
         ctk.set_appearance_mode("light")
         self.root = root
         self.store = store or CompilationStore()
+        self.settings_store = AppSettingsStore(
+            self.store.path.parent / "settings.json"
+        )
+        self.settings = self.settings_store.load()
         self.compilations = self.store.load()
         self.active_compilation: Compilation | None = None
         self.active_page = "home"
@@ -328,6 +399,7 @@ class SummaraizerApp:
         self.page_container: ctk.CTkFrame
         self.sidebar_nav: ctk.CTkFrame
         self.sidebar_compilations: ScrollableFrame
+        self.sidebar_settings_button: ctk.CTkButton
         self.drag_drop_enabled = False
         self.empty_state_icon: ctk.CTkImage | None = None
 
@@ -386,6 +458,21 @@ class SummaraizerApp:
         self.sidebar_compilations.pack(
             fill=BOTH, expand=True, padx=10, pady=(0, 8)
         )
+        self.sidebar_settings_button = ctk.CTkButton(
+            sidebar,
+            text="Settings",
+            command=lambda: self.show_page("settings"),
+            height=40,
+            corner_radius=8,
+            anchor="w",
+            font=("Segoe UI", 12),
+            fg_color="transparent",
+            hover_color="#34495D",
+            text_color="#FFFFFF",
+        )
+        self.sidebar_settings_button.pack(
+            side="bottom", fill=X, padx=10, pady=(0, 4)
+        )
         ctk.CTkLabel(
             sidebar,
             text="Saved on this device",
@@ -431,6 +518,12 @@ class SummaraizerApp:
                 state="normal" if available else "disabled",
             )
             button.pack(fill=X, pady=2)
+
+        active = self.active_page == "settings"
+        self.sidebar_settings_button.configure(
+            font=("Segoe UI", 12, "bold" if active else "normal"),
+            fg_color=COLORS["sidebar_active"] if active else "transparent",
+        )
 
         for compilation in reversed(self.compilations):
             active = self.active_compilation is compilation
@@ -710,17 +803,171 @@ class SummaraizerApp:
             "transcription": self._render_transcription,
             "summary": self._render_summary,
             "chat": self._render_chat,
+            "settings": self._render_settings,
         }
         renderers[page]()
         if page == "summary":
             compilation = self.active_compilation
-            if compilation is not None and compilation.summary_files:
+            if (
+                self.settings.auto_generate
+                and not self.ai_task_running
+                and compilation is not None
+                and compilation.summary_files
+            ):
                 path = compilation.summary_files[self.summary_index]
                 if not self.summary_drafts.get(path, "").strip():
                     self._generate_summary(path)
+        elif page == "transcription":
+            compilation = self.active_compilation
+            if (
+                self.settings.auto_transcribe
+                and not self.ai_task_running
+                and compilation is not None
+                and compilation.audio_files
+            ):
+                path = compilation.audio_files[self.audio_index]
+                transcript = self.transcription_drafts.get(
+                    path, compilation.transcriptions.get(path, "")
+                )
+                if not transcript.strip():
+                    self._generate_transcription(path)
         self._refresh_sidebar()
         if self.drag_drop_enabled:
             self._schedule_drop_targets()
+
+    def _render_settings(self) -> None:
+        self._page_intro(
+            "Settings",
+            "Choose how local AI processes files and when it runs automatically.",
+        )
+        content = Frame(self.page_container, background=COLORS["background"])
+        content.pack(fill=BOTH, expand=True, padx=34, pady=(0, 24))
+        card = self._card(content)
+        card.pack(fill=X, anchor="n")
+
+        Label(
+            card,
+            text="AI processing capacity",
+            font=("Segoe UI", 12, "bold"),
+            foreground=COLORS["text"],
+            background=COLORS["surface"],
+        ).pack(anchor="w")
+        Label(
+            card,
+            text=(
+                "Performance uses the smaller local models, Quality uses the larger "
+                "models, and Auto chooses based on available hardware."
+            ),
+            font=("Segoe UI", 10),
+            foreground=COLORS["body"],
+            background=COLORS["surface"],
+            wraplength=680,
+            justify=LEFT,
+        ).pack(anchor="w", pady=(5, 10))
+        capacity_menu = ctk.CTkOptionMenu(
+            card,
+            values=list(MODEL_CAPACITIES),
+            command=self._set_model_capacity,
+            width=180,
+        )
+        capacity_menu.set(self.settings.model_capacity)
+        capacity_menu.pack(anchor="w", pady=(0, 20))
+
+        Label(
+            card,
+            text="Summary length",
+            font=("Segoe UI", 12, "bold"),
+            foreground=COLORS["text"],
+            background=COLORS["surface"],
+        ).pack(anchor="w")
+        Label(
+            card,
+            text="Longer summaries include more context and allow more generated text.",
+            font=("Segoe UI", 10),
+            foreground=COLORS["body"],
+            background=COLORS["surface"],
+        ).pack(anchor="w", pady=(5, 10))
+        summary_menu = ctk.CTkOptionMenu(
+            card,
+            values=list(SUMMARY_LENGTHS),
+            command=self._set_summary_length,
+            width=180,
+        )
+        summary_menu.set(self.settings.summary_length)
+        summary_menu.pack(anchor="w", pady=(0, 20))
+
+        Label(
+            card,
+            text="Automatic processing",
+            font=("Segoe UI", 12, "bold"),
+            foreground=COLORS["text"],
+            background=COLORS["surface"],
+        ).pack(anchor="w", pady=(0, 10))
+        auto_generate = ctk.CTkSwitch(
+            card,
+            text="Generate summaries automatically when opening Summary",
+            command=lambda: self._set_auto_generate(bool(auto_generate.get())),
+        )
+        if self.settings.auto_generate:
+            auto_generate.select()
+        else:
+            auto_generate.deselect()
+        auto_generate.pack(anchor="w", pady=(0, 10))
+        auto_transcribe = ctk.CTkSwitch(
+            card,
+            text="Transcribe audio automatically when opening Transcription",
+            command=lambda: self._set_auto_transcribe(bool(auto_transcribe.get())),
+        )
+        if self.settings.auto_transcribe:
+            auto_transcribe.select()
+        else:
+            auto_transcribe.deselect()
+        auto_transcribe.pack(anchor="w")
+
+        Label(
+            content,
+            text="Settings are saved on this device and apply to new AI operations.",
+            font=("Segoe UI", 10),
+            foreground=COLORS["muted"],
+            background=COLORS["background"],
+        ).pack(anchor="w", pady=(12, 0))
+
+    def _save_settings(self, settings: AppSettings) -> None:
+        previous_settings = self.settings
+        self.settings = settings
+        try:
+            self.settings_store.save(settings)
+        except OSError as error:
+            self.settings = previous_settings
+            messagebox.showerror(
+                "Unable to save settings",
+                f"Could not write {self.settings_store.path}:\n{error}",
+                parent=self.root,
+            )
+            if self.active_page == "settings":
+                self.show_page("settings")
+
+    def _set_model_capacity(self, value: str) -> None:
+        self._save_settings(
+            AppSettings.from_dict(
+                {**asdict(self.settings), "model_capacity": value}
+            )
+        )
+
+    def _set_summary_length(self, value: str) -> None:
+        self._save_settings(
+            AppSettings.from_dict({**asdict(self.settings), "summary_length": value})
+        )
+
+    def _set_auto_generate(self, enabled: bool) -> None:
+        self._save_settings(
+            AppSettings.from_dict({**asdict(self.settings), "auto_generate": enabled})
+        )
+
+    def _set_auto_transcribe(self, enabled: bool) -> None:
+        self._save_settings(
+            AppSettings.from_dict({**asdict(self.settings), "auto_transcribe": enabled})
+        )
 
     def _page_intro(self, title: str, subtitle: str) -> ctk.CTkFrame:
         intro = ctk.CTkFrame(
@@ -1830,9 +2077,13 @@ class SummaraizerApp:
                     text="Transcription failed · Try again"
                 )
 
+        model_capacity = self.settings.model_capacity
         self._run_ai_task(
             lambda on_progress, on_chunk: transcribe_audio(
-                path, on_progress=on_progress, on_chunk=on_chunk
+                path,
+                on_progress=on_progress,
+                on_chunk=on_chunk,
+                model_capacity=model_capacity,
             ),
             finish,
             "Transcription failed",
@@ -2103,7 +2354,11 @@ class SummaraizerApp:
         ).pack(side=LEFT)
         summary_text = self.summary_drafts.get(path, "")
         if not summary_text:
-            summary_text = "Generating a summary on this device…"
+            summary_text = (
+                "Generating a summary on this device…"
+                if self.settings.auto_generate
+                else "Select Regenerate to create a summary on this device."
+            )
 
         split_area = Frame(summary_card, background=COLORS["surface"])
         split_area.pack(fill=BOTH, expand=True)
@@ -2392,9 +2647,15 @@ class SummaraizerApp:
             editor.insert("end", chunk)
             editor.see("end")
 
+        summary_length = self.settings.summary_length
+        model_capacity = self.settings.model_capacity
         self._run_ai_task(
             lambda on_progress, on_chunk: summarize_document(
-                path, on_progress=on_progress, on_chunk=on_chunk
+                path,
+                on_progress=on_progress,
+                on_chunk=on_chunk,
+                summary_length=summary_length,
+                model_capacity=model_capacity,
             ),
             finish,
             "Summary generation failed",
@@ -2753,26 +3014,26 @@ class SummaraizerApp:
             if self.active_page == "chat":
                 self.show_page("chat")
 
-        def run_answer(on_progress: Callable[[str], None], on_chunk: Callable[[str], None]) -> str:
-            supports_history = any(
-                param.name == "history"
-                or param.kind == inspect.Parameter.VAR_KEYWORD
-                for param in inspect.signature(answer_question).parameters.values()
+        model_capacity = self.settings.model_capacity
+
+        def run_answer(
+            on_progress: Callable[[str], None],
+            on_chunk: Callable[[str], None],
+        ) -> str:
+            parameters = inspect.signature(answer_question).parameters
+            supports_keywords = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in parameters.values()
             )
-            if supports_history and history:
-                return answer_question(
-                    question,
-                    context,
-                    on_progress=on_progress,
-                    on_chunk=on_chunk,
-                    history=history,
-                )
-            return answer_question(
-                question,
-                context,
-                on_progress=on_progress,
-                on_chunk=on_chunk,
-            )
+            arguments: dict[str, object] = {
+                "on_progress": on_progress,
+                "on_chunk": on_chunk,
+            }
+            if history and ("history" in parameters or supports_keywords):
+                arguments["history"] = history
+            if "model_capacity" in parameters:
+                arguments["model_capacity"] = model_capacity
+            return answer_question(question, context, **arguments)
 
         self._run_ai_task(
             run_answer,
