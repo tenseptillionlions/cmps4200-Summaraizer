@@ -50,6 +50,10 @@ DATA_PATH = Path.home() / ".summaraizer" / "compilations.json"
 ModelCapacity = Literal["Performance", "Quality", "Auto"]
 SummaryLength = Literal["Short", "Medium", "Long"]
 
+GUIDE_PAGES = frozenset(
+    {"home", "viewer", "transcription", "summary", "chat", "settings"}
+)
+
 DOCUMENT_TYPES = {".pdf": "PDF", ".txt": "Text"}
 AUDIO_TYPES = {".mp3": "Audio", ".wav": "Audio"}
 SUPPORTED_TYPES = {**DOCUMENT_TYPES, **AUDIO_TYPES}
@@ -177,18 +181,20 @@ class CompilationStore:
 @dataclass
 class AppSettings:
     model_capacity: ModelCapacity = "Auto"
-    summary_length: SummaryLength = "Short"
+    summary_length: SummaryLength = "Medium"
     auto_generate: bool = True
     auto_transcribe: bool = False
+    visited_pages: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: object) -> AppSettings:
         if not isinstance(data, dict):
             raise ValueError("Settings data must be a JSON object.")
         model_capacity = data.get("model_capacity", "Auto")
-        summary_length = data.get("summary_length", "Short")
+        summary_length = data.get("summary_length", "Medium")
         auto_generate = data.get("auto_generate", True)
         auto_transcribe = data.get("auto_transcribe", False)
+        visited_pages = data.get("visited_pages", [])
         if model_capacity not in MODEL_CAPACITIES:
             raise ValueError(f"Unknown model capacity in settings: {model_capacity}")
         if summary_length not in SUMMARY_LENGTHS:
@@ -197,11 +203,17 @@ class AppSettings:
             raise ValueError(
                 "Automatic generation and transcription settings must be booleans."
             )
+        if not isinstance(visited_pages, list) or any(
+            not isinstance(page, str) or page not in GUIDE_PAGES
+            for page in visited_pages
+        ):
+            raise ValueError("Visited pages in settings must be known page names.")
         return cls(
             model_capacity=model_capacity,
             summary_length=summary_length,
             auto_generate=auto_generate,
             auto_transcribe=auto_transcribe,
+            visited_pages=list(dict.fromkeys(visited_pages)),
         )
 
 
@@ -390,18 +402,32 @@ class SummaraizerApp:
         self.audio_duration_seconds = 0.0
         self.audio_position_after: str | None = None
         self.transcription_drafts: dict[str, str] = {}
-        self._drop_window_procs: dict[int, tuple[int, object]] = {}
+        self._drop_window_procs: dict[int, tuple[object, object]] = {}
         self.chat_entry: ctk.CTkTextbox | None = None
         self.chat_messages: list[tuple[str, str]] = []
         self.chat_message_labels: dict[int, Label] = {}
+        self.chat_editing_index: int | None = None
         self.retryable_chat_responses: set[int] = set()
         self.ai_task_running = False
         self.page_container: ctk.CTkFrame
         self.sidebar_nav: ctk.CTkFrame
         self.sidebar_compilations: ScrollableFrame
         self.sidebar_settings_button: ctk.CTkButton
+        self.sidebar_page_buttons: dict[str, ctk.CTkButton] = {}
         self.drag_drop_enabled = False
         self.empty_state_icon: ctk.CTkImage | None = None
+        self.page_guide_steps: list[
+            tuple[ctk.CTkFrame | ctk.CTkButton, str, str]
+        ] = []
+        self.page_guide_panel: ctk.CTkFrame | None = None
+        self.page_guide_index = 0
+        self.page_guide_highlight: tuple[
+            ctk.CTkFrame | ctk.CTkButton, object, float
+        ] | None = None
+        self.transcription_progress: ctk.CTkProgressBar | None = None
+        self.transcription_progress_path: str | None = None
+        self.transcription_progress_value = 0.0
+        self.guide_seen_this_session: set[str] = set()
 
         self.root.title(APP_NAME)
         self.root.geometry("1280x820")
@@ -501,6 +527,7 @@ class SummaraizerApp:
             ("Summary", "summary"),
             ("Deep Dive", "chat"),
         ]
+        self.sidebar_page_buttons = {}
         for label, page in pages:
             available = page == "home" or self.active_compilation is not None
             active = self.active_page == page
@@ -518,6 +545,7 @@ class SummaraizerApp:
                 state="normal" if available else "disabled",
             )
             button.pack(fill=X, pady=2)
+            self.sidebar_page_buttons[page] = button
 
         active = self.active_page == "settings"
         self.sidebar_settings_button.configure(
@@ -550,8 +578,9 @@ class SummaraizerApp:
                 self._setup_native_drag_drop()
                 self.drag_drop_enabled = True
                 self._schedule_drop_targets()
-            except (AttributeError, OSError) as error:
+            except Exception as error:
                 self.drag_drop_enabled = False
+                self._restore_drop_targets()
                 print(f"File drag and drop could not be enabled: {error}", file=sys.stderr)
 
     def _setup_native_drag_drop(self) -> None:
@@ -584,6 +613,15 @@ class SummaraizerApp:
             ctypes.c_void_p,
         ]
         self._set_window_long_ptr.restype = ctypes.c_void_p
+        self._get_window_long_ptr = getattr(
+            self._user32,
+            "GetWindowLongPtrW",
+            getattr(self._user32, "GetWindowLongW", None),
+        )
+        if not self._get_window_long_ptr:
+            raise OSError("GetWindowLongPtr is unavailable")
+        self._get_window_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+        self._get_window_long_ptr.restype = ctypes.c_void_p
         self._call_window_proc = self._user32.CallWindowProcW
         self._call_window_proc.argtypes = [
             ctypes.c_void_p,
@@ -593,6 +631,8 @@ class SummaraizerApp:
             wintypes.LPARAM,
         ]
         self._call_window_proc.restype = ctypes.c_ssize_t
+        self._user32.IsWindow.argtypes = [wintypes.HWND]
+        self._user32.IsWindow.restype = wintypes.BOOL
         self._shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
         self._shell32.DragAcceptFiles.restype = None
         self._shell32.DragQueryFileW.argtypes = [
@@ -630,6 +670,8 @@ class SummaraizerApp:
     def _hook_drop_window(self, hwnd: int) -> None:
         import ctypes
 
+        if not self._user32.IsWindow(hwnd):
+            return
         self._shell32.DragAcceptFiles(hwnd, True)
 
         def wnd_proc(h_wnd: int, msg: int, w_param: int, l_param: int) -> int:
@@ -646,36 +688,78 @@ class SummaraizerApp:
                             w_param, index, buffer, length + 1
                         )
                         paths.append(buffer.value)
+                except BaseException as error:
+                    print(
+                        f"Could not read dropped files: {error}",
+                        file=sys.stderr,
+                    )
                 finally:
-                    self._shell32.DragFinish(w_param)
-                self.root.after(0, lambda: self._on_files_dropped(paths))
+                    try:
+                        self._shell32.DragFinish(w_param)
+                    except BaseException as error:
+                        print(
+                            f"Could not release dropped-file data: {error}",
+                            file=sys.stderr,
+                        )
+                if paths:
+                    try:
+                        self.root.after(0, lambda: self._on_files_dropped(paths))
+                    except TclError:
+                        pass
                 return 0
-            return self._call_window_proc(
-                old_window_proc, h_wnd, msg, w_param, l_param
-            )
+            try:
+                return int(
+                    self._call_window_proc(
+                        old_window_proc, h_wnd, msg, w_param, l_param
+                    )
+                )
+            except BaseException as error:
+                print(f"File drop window callback failed: {error}", file=sys.stderr)
+                return 0
 
-        callback = self._WNDPROC(wnd_proc)
-        old_window_proc = self._set_window_long_ptr(
-            hwnd,
-            self._GWLP_WNDPROC,
-            ctypes.cast(callback, ctypes.c_void_p),
-        )
-        if not old_window_proc:
-            raise OSError(f"Could not register file drop target for window {hwnd}")
-        self._drop_window_procs[hwnd] = (old_window_proc, callback)
+        try:
+            old_window_proc = self._get_window_long_ptr(
+                hwnd, self._GWLP_WNDPROC
+            )
+            if not old_window_proc:
+                raise OSError(f"Could not read the window procedure for {hwnd}")
+            callback = self._WNDPROC(wnd_proc)
+            old_window_proc = self._set_window_long_ptr(
+                hwnd,
+                self._GWLP_WNDPROC,
+                ctypes.cast(callback, ctypes.c_void_p),
+            )
+            if not old_window_proc:
+                raise OSError(f"Could not register file drop target for window {hwnd}")
+            self._drop_window_procs[hwnd] = (old_window_proc, callback)
+        except BaseException:
+            try:
+                self._shell32.DragAcceptFiles(hwnd, False)
+            except BaseException as error:
+                print(f"Could not disable file drop target: {error}", file=sys.stderr)
+            raise
 
     def _restore_drop_targets(self) -> None:
         if not self._drop_window_procs:
             return
+        remaining: dict[int, tuple[object, object]] = {}
         for hwnd, (old_window_proc, _callback) in self._drop_window_procs.items():
+            procedure_restored = False
             try:
-                self._set_window_long_ptr(
+                if not self._user32.IsWindow(hwnd):
+                    continue
+                restored = self._set_window_long_ptr(
                     hwnd, self._GWLP_WNDPROC, old_window_proc
                 )
+                if not restored:
+                    raise OSError(f"Could not restore file drop target for {hwnd}")
+                procedure_restored = True
                 self._shell32.DragAcceptFiles(hwnd, False)
-            except (AttributeError, OSError):
-                continue
-        self._drop_window_procs.clear()
+            except BaseException as error:
+                print(f"Could not restore file drop target: {error}", file=sys.stderr)
+                if not procedure_restored:
+                    remaining[hwnd] = (old_window_proc, _callback)
+        self._drop_window_procs = remaining
 
     def _on_files_dropped(self, files: list[str]) -> None:
         if self.active_page != "viewer" or self.active_compilation is None:
@@ -691,8 +775,11 @@ class SummaraizerApp:
             self.summary_index = 0
             self.summary_drafts.clear()
             self.transcription_drafts.clear()
+            self.transcription_progress_path = None
+            self.transcription_progress_value = 0.0
             self.chat_messages.clear()
             self.chat_message_labels.clear()
+            self.chat_editing_index = None
             self.retryable_chat_responses.clear()
         self.active_compilation = compilation
 
@@ -775,6 +862,7 @@ class SummaraizerApp:
         threading.Thread(target=run, daemon=True, name="local-ai").start()
 
     def show_page(self, page: str) -> None:
+        self._close_page_guide()
         previous_page = self.active_page
         if self.summary_progress is not None:
             self.summary_progress.stop()
@@ -795,6 +883,7 @@ class SummaraizerApp:
                 if previous_page != "transcription":
                     self.transcription_drafts = dict(compilation.transcriptions)
         self.active_page = page
+        self.page_guide_steps = []
         for child in self.page_container.winfo_children():
             child.destroy()
         renderers: dict[str, Callable[[], None]] = {
@@ -832,8 +921,177 @@ class SummaraizerApp:
                 if not transcript.strip():
                     self._generate_transcription(path)
         self._refresh_sidebar()
+        if page == "viewer":
+            self._register_viewer_sidebar_guide_steps()
+        can_show_guide = page in {"home", "settings"} or self.active_compilation is not None
+        if (
+            page in GUIDE_PAGES
+            and can_show_guide
+            and page not in self.settings.visited_pages
+            and page not in self.guide_seen_this_session
+        ):
+            self.guide_seen_this_session.add(page)
+            self._record_page_opened(page)
+            if self.page_guide_steps:
+                self._show_page_guide()
         if self.drag_drop_enabled:
             self._schedule_drop_targets()
+
+    def _record_page_opened(self, page: str) -> None:
+        settings = AppSettings.from_dict(
+            {
+                **asdict(self.settings),
+                "visited_pages": [*self.settings.visited_pages, page],
+            }
+        )
+        previous_settings = self.settings
+        self.settings = settings
+        try:
+            self.settings_store.save(settings)
+        except OSError as error:
+            self.settings = previous_settings
+            messagebox.showerror(
+                "Unable to save guide progress",
+                f"Could not write {self.settings_store.path}:\n{error}",
+                parent=self.root,
+            )
+
+    def _register_page_guide_step(
+        self,
+        target: ctk.CTkFrame | ctk.CTkButton,
+        title: str,
+        description: str,
+    ) -> None:
+        self.page_guide_steps.append((target, title, description))
+
+    def _register_viewer_sidebar_guide_steps(self) -> None:
+        steps = (
+            (
+                "viewer",
+                "Files",
+                "Return here to add files, review the compilation, and open or remove "
+                "individual items.",
+            ),
+            (
+                "transcription",
+                "Transcription",
+                "Open this screen to play audio, transcribe it, and edit or save its "
+                "transcript.",
+            ),
+            (
+                "summary",
+                "Summary",
+                "Generate and edit summaries for the compilation's text and PDF files, "
+                "then finalize the combined summary.",
+            ),
+            (
+                "chat",
+                "Deep Dive",
+                "Ask questions about your compilation. You can edit your messages, "
+                "and Retry can also draw on the model's general learned knowledge.",
+            ),
+        )
+        for page, title, description in steps:
+            button = self.sidebar_page_buttons.get(page)
+            if button is not None:
+                self._register_page_guide_step(button, title, description)
+
+    def _show_page_guide(self) -> None:
+        self.page_guide_index = 0
+        panel = ctk.CTkFrame(
+            self.page_container,
+            width=390,
+            fg_color=COLORS["surface"],
+            border_color=COLORS["accent"],
+            border_width=2,
+            corner_radius=12,
+        )
+        panel.place(relx=1, rely=1, anchor="se", x=-24, y=-24)
+        self.page_guide_panel = panel
+        self._render_page_guide_step()
+
+    def _render_page_guide_step(self) -> None:
+        panel = self.page_guide_panel
+        if panel is None or not self.page_guide_steps:
+            return
+        self._restore_page_guide_highlight()
+        for child in panel.winfo_children():
+            child.destroy()
+
+        target, title, description = self.page_guide_steps[self.page_guide_index]
+        self.page_guide_highlight = (
+            target,
+            target.cget("border_color"),
+            float(target.cget("border_width")),
+        )
+        target.configure(border_color=COLORS["accent"], border_width=3)
+
+        ctk.CTkLabel(
+            panel,
+            text=f"Page guide  ·  {self.page_guide_index + 1} of {len(self.page_guide_steps)}",
+            font=("Segoe UI", 10, "bold"),
+            text_color=COLORS["accent"],
+            anchor="w",
+        ).pack(fill=X, padx=16, pady=(13, 4))
+        ctk.CTkLabel(
+            panel,
+            text=title,
+            font=("Segoe UI", 15, "bold"),
+            text_color=COLORS["text"],
+            anchor="w",
+            wraplength=350,
+        ).pack(fill=X, padx=16, pady=(0, 4))
+        ctk.CTkLabel(
+            panel,
+            text=description,
+            font=("Segoe UI", 11),
+            text_color=COLORS["body"],
+            anchor="w",
+            justify=LEFT,
+            wraplength=350,
+        ).pack(fill=X, padx=16)
+
+        controls = ctk.CTkFrame(panel, fg_color="transparent")
+        controls.pack(fill=X, padx=12, pady=(12, 12))
+        self._button(
+            controls, "Skip guide", self._close_page_guide, compact=True
+        ).pack(side=LEFT)
+        if self.page_guide_index > 0:
+            self._button(
+                controls, "Back", self._previous_page_guide_step, compact=True
+            ).pack(side=RIGHT, padx=(0, 8))
+        is_last_step = self.page_guide_index == len(self.page_guide_steps) - 1
+        self._button(
+            controls,
+            "Done" if is_last_step else "Next",
+            self._close_page_guide if is_last_step else self._next_page_guide_step,
+            primary=True,
+            compact=True,
+        ).pack(side=RIGHT)
+
+    def _next_page_guide_step(self) -> None:
+        if self.page_guide_index < len(self.page_guide_steps) - 1:
+            self.page_guide_index += 1
+            self._render_page_guide_step()
+
+    def _previous_page_guide_step(self) -> None:
+        if self.page_guide_index > 0:
+            self.page_guide_index -= 1
+            self._render_page_guide_step()
+
+    def _restore_page_guide_highlight(self) -> None:
+        if self.page_guide_highlight is None:
+            return
+        target, border_color, border_width = self.page_guide_highlight
+        if target.winfo_exists():
+            target.configure(border_color=border_color, border_width=border_width)
+        self.page_guide_highlight = None
+
+    def _close_page_guide(self) -> None:
+        self._restore_page_guide_highlight()
+        if self.page_guide_panel is not None:
+            self.page_guide_panel.destroy()
+            self.page_guide_panel = None
 
     def _render_settings(self) -> None:
         self._page_intro(
@@ -844,6 +1102,12 @@ class SummaraizerApp:
         content.pack(fill=BOTH, expand=True, padx=34, pady=(0, 24))
         card = self._card(content)
         card.pack(fill=X, anchor="n")
+        self._register_page_guide_step(
+            card,
+            "Choose how AI runs",
+            "Set the processing capacity and summary length (Medium is the default), "
+            "then turn automatic summarizing or transcription on or off.",
+        )
 
         Label(
             card,
@@ -931,6 +1195,21 @@ class SummaraizerApp:
             foreground=COLORS["muted"],
             background=COLORS["background"],
         ).pack(anchor="w", pady=(12, 0))
+        guide_actions = ctk.CTkFrame(content, fg_color="transparent")
+        guide_actions.pack(fill=X, pady=(18, 0))
+        ctk.CTkLabel(
+            guide_actions,
+            text="Seen the guides before? You can restart them at any time.",
+            font=("Segoe UI", 10),
+            text_color=COLORS["muted"],
+            anchor="w",
+        ).pack(side=LEFT, fill=X, expand=True)
+        self._button(
+            guide_actions,
+            "Restart guides",
+            self._restart_guide_system,
+            compact=True,
+        ).pack(side=RIGHT)
 
     def _save_settings(self, settings: AppSettings) -> None:
         previous_settings = self.settings
@@ -946,6 +1225,20 @@ class SummaraizerApp:
             )
             if self.active_page == "settings":
                 self.show_page("settings")
+
+    def _restart_guide_system(self) -> None:
+        if not messagebox.askyesno(
+            "Restart page guides?",
+            "Clear your guide progress and show the Settings guide now? "
+            "Guides on other screens will appear again when you next open them.",
+            parent=self.root,
+        ):
+            return
+        self.guide_seen_this_session.clear()
+        self._save_settings(
+            AppSettings.from_dict({**asdict(self.settings), "visited_pages": []})
+        )
+        self.show_page("settings")
 
     def _set_model_capacity(self, value: str) -> None:
         self._save_settings(
@@ -1052,12 +1345,18 @@ class SummaraizerApp:
             "Your workspace",
             "Create a compilation to bring documents and audio together.",
         )
-        self._button(
+        create_button = self._button(
             intro,
             "+  New compilation",
             self._open_create_dialog,
             primary=True,
-        ).pack(side=RIGHT, anchor="e", pady=(0, 2))
+        )
+        create_button.pack(side=RIGHT, anchor="e", pady=(0, 2))
+        self._register_page_guide_step(
+            create_button,
+            "Create a compilation",
+            "Start here to bring related documents and audio files into one workspace.",
+        )
         intro.pack_configure(fill=X)
 
         summary = Frame(self.page_container, background=COLORS["background"])
@@ -1127,19 +1426,26 @@ class SummaraizerApp:
                 justify="center",
                 wraplength=540,
             ).pack(anchor="center", pady=(6, 14))
-            self._button(
+            create_first_button = self._button(
                 empty_content,
                 "+  Create your first compilation",
                 self._open_create_dialog,
                 primary=True,
                 large=True,
                 font_size=14,
-            ).pack(anchor="center")
+            )
+            create_first_button.pack(anchor="center")
+            self._register_page_guide_step(
+                create_first_button,
+                "Create your first compilation",
+                "After creating one, it will appear here so you can open, rename, or "
+                "remove it.",
+            )
             return
 
         collection = ScrollableFrame(self.page_container)
         collection.pack(fill=BOTH, expand=True, padx=24, pady=(0, 20))
-        for compilation in reversed(self.compilations):
+        for index, compilation in enumerate(reversed(self.compilations)):
             card = self._card(collection.content)
             card.pack(fill=X, pady=(0, 12))
             top = Frame(card, background=COLORS["surface"])
@@ -1151,13 +1457,21 @@ class SummaraizerApp:
                 foreground=COLORS["text"],
                 background=COLORS["surface"],
             ).pack(side=LEFT)
-            self._button(
+            open_button = self._button(
                 top,
                 "Open",
                 lambda selected=compilation: self._open_compilation(selected),
                 primary=True,
                 compact=True,
-            ).pack(side=RIGHT)
+            )
+            open_button.pack(side=RIGHT)
+            if index == 0:
+                self._register_page_guide_step(
+                    open_button,
+                    "Open a compilation",
+                    "Choose Open to continue working, or use Rename and Delete to "
+                    "manage this saved compilation.",
+                )
             self._button(
                 top,
                 "Delete",
@@ -1528,9 +1842,16 @@ class SummaraizerApp:
             compilation.name,
             "Review your files, add more, then continue to transcription or summaries.",
         )
-        self._button(
+        add_files_button = self._button(
             intro, "+  Add files", self._choose_files, primary=True
-        ).pack(side=RIGHT, anchor="e")
+        )
+        add_files_button.pack(side=RIGHT, anchor="e")
+        self._register_page_guide_step(
+            add_files_button,
+            "Add documents and audio",
+            "Add supported documents and audio here, or drag files into the drop area "
+            "below.",
+        )
 
         actions = ctk.CTkFrame(
             self.page_container, fg_color=COLORS["background"], corner_radius=0
@@ -1651,6 +1972,12 @@ class SummaraizerApp:
         # Files panel takes remaining space in the middle
         panel = self._card(self.page_container)
         panel.pack(side="top", fill=BOTH, expand=True, padx=24, pady=(0, 8))
+        self._register_page_guide_step(
+            panel,
+            "Review your files",
+            "This list shows the files in the compilation and their processing status. "
+            "Use each file's actions to open, edit, or remove it.",
+        )
         panel_content = Frame(panel, background=COLORS["surface"], padx=14, pady=12)
         panel_content.pack(fill=BOTH, expand=True)
         header = Frame(panel_content, background=COLORS["surface"])
@@ -1814,9 +2141,14 @@ class SummaraizerApp:
             return
         audio_files = compilation.audio_files
         if not audio_files:
-            self._page_intro(
+            intro = self._page_intro(
                 "No audio files",
                 "Add an audio file in the compilation viewer to use transcription.",
+            )
+            self._register_page_guide_step(
+                intro,
+                "Transcribe audio",
+                "Add an audio file from Files to enable local transcription and playback.",
             )
             self._button(
                 self.page_container,
@@ -1825,7 +2157,7 @@ class SummaraizerApp:
             ).pack(anchor="w", padx=34)
             return
         self.audio_index = min(self.audio_index, len(audio_files) - 1)
-        self._page_intro(
+        intro = self._page_intro(
             "Audio transcription",
             "Transcribe audio on this device, then review and edit the result.",
         )
@@ -1836,6 +2168,11 @@ class SummaraizerApp:
         files_panel = self._card(body, width=230)
         files_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
         files_panel.grid_propagate(False)
+        self._register_page_guide_step(
+            files_panel,
+            "Choose an audio file",
+            "Select a file from this list to switch between audio in your compilation.",
+        )
         Label(
             files_panel,
             text="Audio files",
@@ -1882,22 +2219,51 @@ class SummaraizerApp:
             background=COLORS["surface"],
         )
         self.audio_status_label.pack(anchor="w", pady=(4, 0))
+        self.transcription_progress = ctk.CTkProgressBar(
+            file_info,
+            mode="determinate",
+            height=5,
+            progress_color=COLORS["accent"],
+            fg_color=COLORS["accent_light"],
+        )
+        self.transcription_progress.set(
+            self.transcription_progress_value
+            if self.transcription_progress_path == path
+            else 0
+        )
+        if self.transcription_progress_path == path:
+            self.transcription_progress.pack(fill=X, pady=(8, 0))
         actions = Frame(audio_header, background=COLORS["surface"])
         actions.pack(side=RIGHT, padx=(8, 0))
-        self._button(
+        save_transcript_button = self._button(
             actions,
-            "Save Edits",
+            "Save",
             lambda selected=path: self._save_transcription(selected),
             success=True,
             compact=True,
-        ).pack(side=RIGHT, padx=(6, 0))
-        self._button(
+        )
+        save_transcript_button.pack(side=RIGHT, padx=(6, 0))
+        self._register_page_guide_step(
+            save_transcript_button,
+            "Save the transcript",
+            "Save writes your edited transcript beside the audio file. During "
+            "transcription, the progress bar under the audio status tracks completed "
+            "segments.",
+        )
+        transcribe_button = self._button(
             actions,
             "Transcribe",
             lambda selected=path: self._generate_transcription(selected),
             primary=True,
             compact=True,
-        ).pack(side=RIGHT, padx=(6, 0))
+        )
+        transcribe_button.pack(side=RIGHT, padx=(6, 0))
+        self._register_page_guide_step(
+            transcribe_button,
+            "Transcribe audio locally",
+            "Create a transcript on this device. Watch the segment progress bar under "
+            "the audio status, then edit the transcript before saving.",
+        )
         self._button(
             actions,
             "Cancel",
@@ -1960,6 +2326,11 @@ class SummaraizerApp:
 
         transcript_card = self._card(content)
         transcript_card.pack(fill=BOTH, expand=True)
+        self._register_page_guide_step(
+            transcript_card,
+            "Review the transcript",
+            "Read and directly edit the generated transcript here, then choose Save.",
+        )
         transcript_header = Frame(transcript_card, background=COLORS["surface"])
         transcript_header.pack(fill=X, pady=(0, 10))
         Label(
@@ -2026,6 +2397,12 @@ class SummaraizerApp:
         compilation = self._require_compilation()
         if compilation is None:
             return
+        self.transcription_progress_path = path
+        self.transcription_progress_value = 0.0
+        if self.transcription_progress is not None:
+            self.transcription_progress.set(0)
+            if not self.transcription_progress.winfo_manager():
+                self.transcription_progress.pack(fill=X, pady=(8, 0))
         if (
             self.audio_status_label is not None
             and self.audio_status_label.winfo_exists()
@@ -2038,6 +2415,9 @@ class SummaraizerApp:
             if self.active_compilation is not compilation:
                 return
             self.transcription_drafts[path] = transcript
+            self.transcription_progress_value = 1.0
+            if self.transcription_progress is not None:
+                self.transcription_progress.set(1)
             if self.active_page == "transcription":
                 self.show_page("transcription")
 
@@ -2049,6 +2429,24 @@ class SummaraizerApp:
                 and self.audio_status_label.winfo_exists()
             ):
                 self.audio_status_label.configure(text=message)
+                match = re.search(
+                    r"(Transcribing|Completed) audio segment (\d+) of (\d+)",
+                    message,
+                    re.IGNORECASE,
+                )
+                if match is not None:
+                    stage, segment, total = match.groups()
+                    completed = int(segment) - (stage.casefold() == "transcribing")
+                    total_count = int(total)
+                    if total_count > 0:
+                        self.transcription_progress_value = min(
+                            1.0, max(0, completed) / total_count
+                        )
+                        progress_bar = self.transcription_progress
+                        if progress_bar is not None and progress_bar.winfo_exists():
+                            progress_bar.set(self.transcription_progress_value)
+                            if not progress_bar.winfo_manager():
+                                progress_bar.pack(fill=X, pady=(8, 0))
 
         def receive_chunk(chunk: str) -> None:
             nonlocal stream_started
@@ -2067,6 +2465,9 @@ class SummaraizerApp:
             editor.see("end")
 
         def failed(_error: Exception) -> None:
+            if self.transcription_progress_path == path:
+                self.transcription_progress_path = None
+                self.transcription_progress_value = 0.0
             if (
                 self.active_compilation is compilation
                 and self.transcription_editor_path == path
@@ -2076,6 +2477,10 @@ class SummaraizerApp:
                 self.audio_status_label.configure(
                     text="Transcription failed · Try again"
                 )
+                progress_bar = self.transcription_progress
+                if progress_bar is not None and progress_bar.winfo_exists():
+                    progress_bar.set(0)
+                    progress_bar.pack_forget()
 
         model_capacity = self.settings.model_capacity
         self._run_ai_task(
@@ -2135,6 +2540,9 @@ class SummaraizerApp:
 
     def _discard_transcription(self, path: str) -> None:
         self.transcription_drafts.pop(path, None)
+        if self.transcription_progress_path == path:
+            self.transcription_progress_path = None
+            self.transcription_progress_value = 0.0
         self._stop_audio()
         self.show_page("viewer")
 
@@ -2291,9 +2699,14 @@ class SummaraizerApp:
             return
         files = compilation.summary_files
         if not files:
-            self._page_intro(
+            intro = self._page_intro(
                 "No text or PDF files to summarize",
                 "Summary generation only includes .txt and .pdf files in this compilation.",
+            )
+            self._register_page_guide_step(
+                intro,
+                "Generate summaries",
+                "Add a text or PDF file from the Files screen to make it available here.",
             )
             self._button(
                 self.page_container,
@@ -2302,9 +2715,15 @@ class SummaraizerApp:
             ).pack(anchor="w", padx=34)
             return
         self.summary_index = min(self.summary_index, len(files) - 1)
-        self._page_intro(
+        intro = self._page_intro(
             "Summary generation",
             "Generate local summaries for each file, then finalize the compilation summary.",
+        )
+        self._register_page_guide_step(
+            intro,
+            "Summarize your files",
+            "Summaries are generated on this device. Review each file, then finalize "
+            "the compilation summary when ready.",
         )
 
         # Body packed fill=BOTH, expand=True
@@ -2317,6 +2736,11 @@ class SummaraizerApp:
         files_panel = self._card(body, width=250)
         files_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
         files_panel.grid_propagate(False)
+        self._register_page_guide_step(
+            files_panel,
+            "Select a source file",
+            "Choose a file here to review its source text and generated summary.",
+        )
         Label(
             files_panel,
             text="Compilation files",
@@ -2342,6 +2766,12 @@ class SummaraizerApp:
         path = files[self.summary_index]
         summary_card = self._card(content)
         summary_card.grid(row=0, column=0, sticky="nsew")
+        self._register_page_guide_step(
+            summary_card,
+            "Compare source and summary",
+            "The original text appears beside the generated summary. Regenerate or "
+            "edit the summary, then save or finalize it.",
+        )
 
         card_header = Frame(summary_card, background=COLORS["surface"])
         card_header.pack(fill=X, pady=(0, 10))
@@ -2385,13 +2815,14 @@ class SummaraizerApp:
             foreground=COLORS["text"],
             background="#F1F5F9",
         ).pack(side=LEFT)
-        self._button(
+        open_source_button = self._button(
             left_header,
             "Open file",
             lambda selected=path: self._open_file(selected),
             primary=True,
             compact=True,
-        ).pack(side=RIGHT)
+        )
+        open_source_button.pack(side=RIGHT)
 
         source_text_area = Frame(left_pane, background=COLORS["surface"])
         source_text_area.pack(fill=BOTH, expand=True)
@@ -2433,13 +2864,20 @@ class SummaraizerApp:
             foreground=COLORS["text"],
             background="#EEF2FF",
         ).pack(side=LEFT)
-        self._button(
+        regenerate_button = self._button(
             right_header,
             "Regenerate",
             lambda selected=path: self._generate_summary(selected),
             primary=True,
             compact=True,
-        ).pack(side=RIGHT)
+        )
+        regenerate_button.pack(side=RIGHT)
+        self._register_page_guide_step(
+            regenerate_button,
+            "Generate a summary",
+            "Regenerate creates a new local summary. Edit the text on the right, then "
+            "save or finalize it.",
+        )
 
         summary_area = Frame(right_pane, background=COLORS["surface"])
         summary_area.pack(fill=BOTH, expand=True)
@@ -2489,24 +2927,45 @@ class SummaraizerApp:
 
         has_next = self.summary_index < len(files) - 1
         if has_next:
-            self._button(
+            next_file_button = self._button(
                 right_controls,
                 "Next File",
                 self._next_summary_file,
                 primary=True,
-            ).pack(side=RIGHT)
-            self._button(
+            )
+            next_file_button.pack(side=RIGHT)
+            self._register_page_guide_step(
+                next_file_button,
+                "Move through the files",
+                "Review each source and summary. Next File saves your current draft and "
+                "opens the following file.",
+            )
+            save_summary_button = self._button(
                 left_controls,
                 "Save",
                 self._save_summary_edits,
-            ).pack(side=LEFT, padx=(0, 8))
+            )
+            save_summary_button.pack(side=LEFT, padx=(0, 8))
+            self._register_page_guide_step(
+                save_summary_button,
+                "Save summary edits",
+                "Save keeps your edited per-file summaries without finalizing the "
+                "combined compilation summary.",
+            )
         else:
-            self._button(
+            finalize_button = self._button(
                 right_controls,
                 "Finalize",
                 self._finalize_summary,
                 primary=True,
-            ).pack(side=RIGHT)
+            )
+            finalize_button.pack(side=RIGHT)
+            self._register_page_guide_step(
+                finalize_button,
+                "Finalize the compilation",
+                "Finalize saves the reviewed summaries and creates the combined "
+                "compilation summary.",
+            )
 
         self._button(
             left_controls,
@@ -2769,12 +3228,24 @@ class SummaraizerApp:
     def _render_chat(self) -> None:
         if self._require_compilation() is None:
             return
-        self._page_intro(
+        intro = self._page_intro(
             "Deep Dive",
             "Ask questions about your files using a language model running on this device.",
         )
+        self._register_page_guide_step(
+            intro,
+            "Explore with questions",
+            "Ask questions about the files in this compilation. Responses are generated "
+            "by a language model running on this device.",
+        )
         card = self._card(self.page_container)
         card.pack(fill=BOTH, expand=True, padx=24, pady=(0, 18))
+        self._register_page_guide_step(
+            card,
+            "Ask and review",
+            "Type a question in the composer and choose Send. Your conversation appears "
+            "above, where you can review previous answers.",
+        )
         conversation = ScrollableFrame(card)
         conversation.pack(fill=BOTH, expand=True)
         if not self.chat_messages:
@@ -2808,6 +3279,40 @@ class SummaraizerApp:
                 padx=12,
                 pady=4,
             ).pack(anchor="w")
+            if speaker == "You" and self.chat_editing_index == message_index:
+                editor = ctk.CTkTextbox(
+                    message,
+                    font=("Segoe UI", 11),
+                    wrap="word",
+                    height=72,
+                    corner_radius=8,
+                    border_width=1,
+                    border_color=COLORS["border"],
+                    fg_color="#FFFFFF",
+                    text_color=COLORS["text"],
+                )
+                editor.insert("1.0", text)
+                editor.pack(fill=X, padx=8, pady=(0, 8))
+                edit_actions = ctk.CTkFrame(message, fg_color="transparent")
+                edit_actions.pack(fill=X, padx=8, pady=(0, 8))
+                self._button(
+                    edit_actions,
+                    "Save",
+                    lambda selected=message_index, field=editor: (
+                        self._save_chat_message_edit(selected, field)
+                    ),
+                    primary=True,
+                    compact=True,
+                ).pack(side=RIGHT)
+                self._button(
+                    edit_actions,
+                    "Cancel",
+                    self._cancel_chat_message_edit,
+                    compact=True,
+                ).pack(side=RIGHT, padx=(0, 6))
+                editor.focus_set()
+                continue
+
             message_label = Label(
                 message,
                 text=text,
@@ -2821,15 +3326,45 @@ class SummaraizerApp:
             )
             message_label.pack(anchor="w")
             self.chat_message_labels[message_index] = message_label
+            if speaker == "You":
+                edit_button = self._button(
+                    message,
+                    "Edit",
+                    lambda selected=message_index: self._edit_chat_message(selected),
+                    compact=True,
+                )
+                edit_button.pack(anchor="w", padx=8, pady=(0, 8))
+                if not any(
+                    title == "Edit your message"
+                    for _target, title, _description in self.page_guide_steps
+                ):
+                    self._register_page_guide_step(
+                        edit_button,
+                        "Edit your message",
+                        "Choose Edit under one of your messages to revise it directly "
+                        "in the conversation. Retry can also use the model's general "
+                        "learned knowledge, not only compilation files.",
+                    )
             if message_index in self.retryable_chat_responses:
-                self._button(
+                retry_button = self._button(
                     message,
                     "Retry",
                     lambda selected=message_index: self._retry_chat_response(
                         selected
                     ),
                     compact=True,
-                ).pack(anchor="w", pady=(8, 0))
+                )
+                retry_button.pack(anchor="w", pady=(8, 0))
+                if not any(
+                    title == "Retry an answer"
+                    for _target, title, _description in self.page_guide_steps
+                ):
+                    self._register_page_guide_step(
+                        retry_button,
+                        "Retry an answer",
+                        "Retry the answer using the compilation and the model's general "
+                        "learned knowledge.",
+                    )
         composer = Frame(card, background=COLORS["surface"])
         composer.pack(fill=X, pady=(14, 0))
         entry = ctk.CTkTextbox(
@@ -2846,9 +3381,16 @@ class SummaraizerApp:
         self.chat_entry = entry
         entry.pack(side=LEFT, fill=X, expand=True, padx=(0, 10))
 
-        self._button(
+        send_button = self._button(
             composer, "Send", self._send_chat_message, primary=True
-        ).pack(side=RIGHT)
+        )
+        send_button.pack(side=RIGHT)
+        self._register_page_guide_step(
+            send_button,
+            "Ask a question",
+            "Send your question here. You can edit your own messages in the "
+            "conversation, and Retry may also draw on the model's learned knowledge.",
+        )
         self._button(
             composer, "Close", self._close_chat
         ).pack(side=RIGHT, padx=(0, 8))
@@ -2869,7 +3411,65 @@ class SummaraizerApp:
         entry.bind("<Return>", handle_chat_return)
         entry.focus_set()
 
+    def _edit_chat_message(self, message_index: int) -> None:
+        if self.ai_task_running:
+            messagebox.showinfo(
+                "Local AI is busy",
+                "Wait for the current response to finish before editing a message.",
+                parent=self.root,
+            )
+            return
+        if (
+            0 <= message_index < len(self.chat_messages)
+            and self.chat_messages[message_index][0] == "You"
+        ):
+            self.chat_editing_index = message_index
+            self.show_page("chat")
+
+    def _save_chat_message_edit(
+        self, message_index: int, editor: ctk.CTkTextbox
+    ) -> None:
+        if self.ai_task_running:
+            messagebox.showinfo(
+                "Local AI is busy",
+                "Wait for the current response to finish before saving an edit.",
+                parent=self.root,
+            )
+            return
+        if not 0 <= message_index < len(self.chat_messages):
+            return
+        question = editor.get("1.0", "end-1c").strip()
+        if not question:
+            messagebox.showinfo(
+                "Enter a question",
+                "A message cannot be empty.",
+                parent=self.root,
+            )
+            return
+        if self.chat_messages[message_index][0] != "You":
+            return
+        self.chat_messages[message_index] = ("You", question)
+        response_index = message_index + 1
+        if (
+            response_index < len(self.chat_messages)
+            and self.chat_messages[response_index][0] == "Summaraizer"
+        ):
+            self.chat_messages[response_index] = (
+                "Summaraizer",
+                "Question edited. Retry for an updated answer. Later replies may "
+                "reflect the earlier wording.",
+            )
+            self.retryable_chat_responses.add(response_index)
+        self.chat_editing_index = None
+        self.show_page("chat")
+
+    def _cancel_chat_message_edit(self) -> None:
+        self.chat_editing_index = None
+        self.show_page("chat")
+
     def _send_chat_message(self) -> None:
+        if self.chat_editing_index is not None:
+            return
         question = (
             self.chat_entry.get("1.0", "end-1c").strip()
             if self.chat_entry
@@ -2936,6 +3536,8 @@ class SummaraizerApp:
             "Generating response…",
             "The local model could not answer. Retry after checking the error.",
             "I couldn't find relevant passages in this compilation to answer that question.",
+            "Question edited. Retry for an updated answer. Later replies may "
+            "reflect the earlier wording.",
         }
         history: list[tuple[str, str]] = []
         prior = self.chat_messages[: max(0, response_index - 1)]
@@ -2962,6 +3564,7 @@ class SummaraizerApp:
         response_index: int,
         question: str,
         context: str,
+        allow_general_knowledge: bool = False,
     ) -> None:
         streamed_text = ""
         history = self._chat_history_before(response_index)
@@ -3033,6 +3636,8 @@ class SummaraizerApp:
                 arguments["history"] = history
             if "model_capacity" in parameters:
                 arguments["model_capacity"] = model_capacity
+            if "allow_general_knowledge" in parameters:
+                arguments["allow_general_knowledge"] = allow_general_knowledge
             return answer_question(question, context, **arguments)
 
         self._run_ai_task(
@@ -3052,10 +3657,12 @@ class SummaraizerApp:
         speaker, _poor_response = self.chat_messages[response_index]
         if speaker != "Summaraizer" or response_index == 0:
             return
+        question_speaker, question = self.chat_messages[response_index - 1]
+        if question_speaker != "You":
+            return
         compilation = self._require_compilation()
         if compilation is None:
             return
-        question = self.chat_messages[response_index - 1][1]
         try:
             context = self._compilation_context(compilation)
         except (FileNotFoundError, RuntimeError, ValueError, OSError) as error:
@@ -3066,10 +3673,17 @@ class SummaraizerApp:
         self.retryable_chat_responses.discard(response_index)
         self.chat_messages[response_index] = (speaker, "Thinking locally…")
         self.show_page("chat")
-        self._answer_chat(compilation, response_index, question, context)
+        self._answer_chat(
+            compilation,
+            response_index,
+            question,
+            context,
+            allow_general_knowledge=True,
+        )
 
     def _close_chat(self) -> None:
         self.chat_entry = None
+        self.chat_editing_index = None
         self.show_page("viewer")
 
 

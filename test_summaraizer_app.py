@@ -1,3 +1,4 @@
+import ctypes
 import json
 import queue
 import sys
@@ -340,6 +341,54 @@ class LocalAIBackendTests(unittest.TestCase):
         self.assertIn("couldn't find relevant passages", answer)
         generate.assert_not_called()
 
+    def test_chat_retry_can_answer_from_general_learned_knowledge(self) -> None:
+        with patch.object(
+            ai_backend, "_generate", return_value="A general answer."
+        ) as generate:
+            answer = ai_backend.answer_question(
+                "How many moons does Mars have?",
+                "[weather.txt]\nThe field team measured rainfall during the storm.",
+                allow_general_knowledge=True,
+            )
+
+        self.assertEqual(answer, "A general answer.")
+        prompt = generate.call_args.args[0]
+        self.assertIn("general learned knowledge", prompt[0]["content"])
+        self.assertIn("outside the compilation", prompt[0]["content"])
+        self.assertIn("No relevant passages", prompt[-1]["content"])
+
+    def test_chat_retry_can_use_general_knowledge_without_compilation_context(self) -> None:
+        with patch.object(ai_backend, "_generate", return_value="A general answer.") as generate:
+            answer = ai_backend.answer_question(
+                "What is photosynthesis?",
+                "",
+                allow_general_knowledge=True,
+            )
+
+        self.assertEqual(answer, "A general answer.")
+        generate.assert_called_once()
+
+    def test_chat_retry_includes_retrieved_passages_alongside_general_knowledge(self) -> None:
+        with patch.object(ai_backend, "_generate", return_value="Combined answer.") as generate:
+            answer = ai_backend.answer_question(
+                "What did the storm measure?",
+                "[weather.txt]\nThe field team measured rainfall during the storm.",
+                allow_general_knowledge=True,
+            )
+
+        self.assertEqual(answer, "Combined answer.")
+        prompt = generate.call_args.args[0]
+        self.assertIn("general learned knowledge", prompt[0]["content"])
+        self.assertIn("measured rainfall", prompt[-1]["content"])
+
+    def test_chat_without_general_knowledge_requires_context(self) -> None:
+        with self.assertRaisesRegex(ValueError, "no readable documents"):
+            ai_backend.answer_question(
+                "What is photosynthesis?",
+                "   ",
+                allow_general_knowledge=False,
+            )
+
     def test_chat_generation_receives_retrieved_passages_not_full_compilation(self) -> None:
         context = (
             "[weather.txt]\n"
@@ -610,7 +659,9 @@ class LocalAIBackendTests(unittest.TestCase):
     def test_summary_prompt_limits_input_and_requests_one_short_paragraph(self) -> None:
         source = "A" * (ai_backend.SUMMARY_INPUT_MAX_CHARS + 500)
         with patch.object(ai_backend, "_generate", return_value="Short summary.") as generate:
-            result = ai_backend.summarize_text(source, "long.txt")
+            result = ai_backend.summarize_text(
+                source, "long.txt", summary_length="Short"
+            )
 
         self.assertEqual(result, "Short summary.")
         prompt = generate.call_args.args[0]
@@ -643,6 +694,14 @@ class LocalAIBackendTests(unittest.TestCase):
             self.assertIn("Remaining source text omitted", prompt[1]["content"])
             self.assertEqual(generate.call_args.kwargs["max_new_tokens"], token_limit)
 
+    def test_default_summary_uses_medium_profile(self) -> None:
+        with patch.object(ai_backend, "_generate", return_value="Medium summary.") as generate:
+            ai_backend.summarize_text("A source to summarize.")
+
+        prompt = generate.call_args.args[0]
+        self.assertIn("6-8 sentences", prompt[0]["content"])
+        self.assertEqual(generate.call_args.kwargs["max_new_tokens"], 400)
+
     def test_transcription_formats_local_model_segments_with_timestamps(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "audio.wav"
@@ -674,6 +733,7 @@ class LocalAIBackendTests(unittest.TestCase):
             )
             self.assertEqual(streamed, ["[0:00] Hello world\n"])
             self.assertIn("Transcribing audio segment 1 of 1…", progress)
+            self.assertIn("Completed audio segment 1 of 1.", progress)
 
     def test_text_generation_streams_model_output_and_loading_status(self) -> None:
         streamed: list[str] = []
@@ -802,12 +862,14 @@ class AppSettingsStoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = AppSettingsStore(Path(directory) / "settings.json")
             self.assertEqual(store.load(), AppSettings())
+            self.assertEqual(store.load().summary_length, "Medium")
 
             settings = AppSettings(
                 model_capacity="Quality",
                 summary_length="Long",
                 auto_generate=False,
                 auto_transcribe=True,
+                visited_pages=["home", "viewer"],
             )
             store.save(settings)
             self.assertEqual(store.load(), settings)
@@ -818,6 +880,16 @@ class AppSettingsStoreTests(unittest.TestCase):
             path.write_text('{"model_capacity": "Invalid"}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Unknown model capacity"):
                 AppSettingsStore(path).load()
+
+    def test_invalid_visited_pages_are_reported(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Visited pages"):
+            AppSettings.from_dict({"visited_pages": ["unknown"]})
+
+    def test_visited_pages_are_deduplicated_preserving_order(self) -> None:
+        settings = AppSettings.from_dict(
+            {"visited_pages": ["home", "viewer", "home", "summary"]}
+        )
+        self.assertEqual(settings.visited_pages, ["home", "viewer", "summary"])
 
 
 class GuiIntuitionTests(unittest.TestCase):
@@ -920,6 +992,112 @@ class GuiIntuitionTests(unittest.TestCase):
                 res.extend(self._find_labels(child))
         return res
 
+    def test_first_visit_guide_tracks_page_and_restores_highlight(self) -> None:
+        self.app._close_page_guide()
+        self.app.show_page("viewer")
+
+        self.assertIsNotNone(self.app.page_guide_panel)
+        self.assertIn("viewer", self.app.settings_store.load().visited_pages)
+        self.assertEqual(self.app.page_guide_index, 0)
+        target, _, original_border_width = self.app.page_guide_highlight
+        self.assertEqual(target.cget("border_color"), COLORS["accent"])
+
+        self.app._next_page_guide_step()
+        self.assertEqual(self.app.page_guide_index, 1)
+        self.app._close_page_guide()
+
+        self.assertIsNone(self.app.page_guide_panel)
+        self.assertEqual(target.cget("border_width"), original_border_width)
+        self.app.show_page("viewer")
+        self.assertIsNone(self.app.page_guide_panel)
+
+    def test_first_visit_guide_covers_every_screen(self) -> None:
+        self.assertIsNotNone(self.app.page_guide_panel)
+        self.assertIn("home", self.app.settings.visited_pages)
+        self.app._close_page_guide()
+
+        source = Path(self.temp_dir.name) / "source.txt"
+        source.write_text("A source document.", encoding="utf-8")
+        audio = Path(self.temp_dir.name) / "recording.wav"
+        audio.write_bytes(b"audio")
+        self.compilation.files = [str(source.resolve()), str(audio.resolve())]
+        self.app._set_auto_generate(False)
+
+        for page in ("viewer", "transcription", "summary", "chat", "settings"):
+            with self.subTest(page=page):
+                self.app.show_page(page)
+                self.assertIsNotNone(self.app.page_guide_panel)
+                self.assertTrue(self.app.page_guide_steps)
+                self.app._close_page_guide()
+
+    def test_viewer_guide_calls_out_each_sidebar_feature(self) -> None:
+        self.app.show_page("viewer")
+
+        targets = {
+            target.cget("text"): description
+            for target, _title, description in self.app.page_guide_steps
+            if isinstance(target, ctk.CTkButton)
+        }
+        self.assertIn("Files", targets)
+        self.assertIn("Transcription", targets)
+        self.assertIn("Summary", targets)
+        self.assertIn("Deep Dive", targets)
+        self.assertIn("edit your messages", targets["Deep Dive"])
+        target = self.app.sidebar_page_buttons["chat"]
+        target_index = next(
+            index
+            for index, (candidate, _title, _description) in enumerate(
+                self.app.page_guide_steps
+            )
+            if candidate is target
+        )
+        for _ in range(target_index):
+            self.app._next_page_guide_step()
+        self.assertIs(self.app.page_guide_highlight[0], target)
+        self.assertEqual(target.cget("border_color"), COLORS["accent"])
+        self.app._close_page_guide()
+
+    def test_settings_can_restart_page_guides(self) -> None:
+        self.app.show_page("settings")
+        self.app._close_page_guide()
+        button_texts = [
+            str(button.cget("text"))
+            for button in self._find_buttons(self.app.page_container)
+        ]
+        self.assertIn("Restart guides", button_texts)
+
+        with patch("summaraizer_app.messagebox.askyesno", return_value=False):
+            self.app._restart_guide_system()
+        self.assertIn("home", self.app.settings.visited_pages)
+
+        with patch("summaraizer_app.messagebox.askyesno", return_value=True):
+            self.app._restart_guide_system()
+
+        self.assertEqual(self.app.settings.visited_pages, ["settings"])
+        self.assertIsNotNone(self.app.page_guide_panel)
+        self.app.show_page("viewer")
+        self.assertIsNotNone(self.app.page_guide_panel)
+
+    def test_page_guide_previous_step_and_empty_pages(self) -> None:
+        self.app._close_page_guide()
+        self.app.show_page("viewer")
+        self.assertEqual(self.app.page_guide_index, 0)
+        self.app._previous_page_guide_step()
+        self.assertEqual(self.app.page_guide_index, 0)
+        self.app._next_page_guide_step()
+        self.assertEqual(self.app.page_guide_index, 1)
+        self.app._previous_page_guide_step()
+        self.assertEqual(self.app.page_guide_index, 0)
+        self.app._close_page_guide()
+
+        # Empty transcription and summary pages still show their guide without error
+        self.compilation.files = []
+        for page in ("transcription", "summary"):
+            self.app.show_page(page)
+            self.assertIsNotNone(self.app.page_guide_panel)
+            self.assertTrue(self.app.page_guide_steps)
+            self.app._close_page_guide()
+
     def test_drag_and_drop_on_viewer_page(self) -> None:
         self.app.show_page("viewer")
         doc_path = Path(self.temp_dir.name) / "doc1.txt"
@@ -933,6 +1111,86 @@ class GuiIntuitionTests(unittest.TestCase):
         self.assertIn(str(audio_path.resolve()), self.compilation.files)
         # Dropping audio file automatically navigates to transcription
         self.assertEqual(self.app.active_page, "transcription")
+
+    def test_native_drop_callback_contains_errors_and_releases_drop_data(self) -> None:
+        class FakeShell:
+            finished = 0
+
+            def DragAcceptFiles(self, _hwnd, _enabled):
+                return None
+
+            def DragQueryFileW(self, *_args):
+                raise OSError("simulated file-drop API failure")
+
+            def DragFinish(self, _drop):
+                self.finished += 1
+
+        app = object.__new__(SummaraizerApp)
+        app._user32 = types.SimpleNamespace(IsWindow=lambda _hwnd: True)
+        app._shell32 = FakeShell()
+        callback_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+        app._WNDPROC = callback_type(
+            ctypes.c_ssize_t,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        )
+        app._WM_DROPFILES = 0x0233
+        app._GWLP_WNDPROC = -4
+        app._get_window_long_ptr = lambda *_args: 1
+        app._set_window_long_ptr = lambda *_args: 1
+        app._call_window_proc = lambda *_args: (_ for _ in ()).throw(
+            OSError("simulated window procedure failure")
+        )
+        app._drop_window_procs = {}
+        SummaraizerApp._hook_drop_window(app, 1)
+
+        callback = app._drop_window_procs[1][1]
+        with patch("builtins.print"):
+            self.assertEqual(callback(1, app._WM_DROPFILES, 42, 0), 0)
+            self.assertEqual(callback(1, 0x0001, 0, 0), 0)
+        self.assertEqual(app._shell32.finished, 1)
+
+    def test_native_drop_hook_and_restore_handle_invalid_windows_and_failures(self) -> None:
+        drag_accept_calls: list[tuple[int, bool]] = []
+
+        class FakeShell:
+            def DragAcceptFiles(self, hwnd, enabled):
+                drag_accept_calls.append((hwnd, enabled))
+
+        app = object.__new__(SummaraizerApp)
+        app._user32 = types.SimpleNamespace(IsWindow=lambda hwnd: hwnd != 99)
+        app._shell32 = FakeShell()
+        callback_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+        app._WNDPROC = callback_type(
+            ctypes.c_ssize_t,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        )
+        app._WM_DROPFILES = 0x0233
+        app._GWLP_WNDPROC = -4
+        app._drop_window_procs = {}
+
+        # Non-existent window is skipped without calling DragAcceptFiles
+        SummaraizerApp._hook_drop_window(app, 99)
+        self.assertEqual(drag_accept_calls, [])
+
+        # Failure while reading window procedure disables DragAcceptFiles cleanly
+        app._get_window_long_ptr = lambda *_args: 0
+        with self.assertRaises(OSError):
+            SummaraizerApp._hook_drop_window(app, 1)
+        self.assertEqual(drag_accept_calls, [(1, True), (1, False)])
+
+        # _restore_drop_targets drops invalid windows and retains failed restorations
+        app._drop_window_procs = {99: (10, object()), 2: (20, object())}
+        app._set_window_long_ptr = lambda *_args: 0
+        with patch("builtins.print"):
+            SummaraizerApp._restore_drop_targets(app)
+        self.assertNotIn(99, app._drop_window_procs)
+        self.assertIn(2, app._drop_window_procs)
 
     def test_open_file_capabilities(self) -> None:
         self.app.show_page("viewer")
@@ -951,7 +1209,7 @@ class GuiIntuitionTests(unittest.TestCase):
             self.app._open_file(str(doc_path))
             mock_start.assert_called_once_with(str(doc_path.resolve()))
 
-    def test_local_transcription_and_save_edits_button(self) -> None:
+    def test_local_transcription_and_save_button(self) -> None:
         audio_path = Path(self.temp_dir.name) / "audio.mp3"
         audio_path.write_text("audio bytes", encoding="utf-8")
         self.compilation.files.append(str(audio_path.resolve()))
@@ -970,12 +1228,12 @@ class GuiIntuitionTests(unittest.TestCase):
             "Transcript for audio.mp3",
         )
 
-        # Primary button is "Save Edits"
+        # Primary button is "Save"
         buttons = self._find_buttons(self.app.page_container)
-        save_edits_btns = [b for b in buttons if b.cget("text") == "Save Edits"]
-        self.assertEqual(len(save_edits_btns), 1)
-        save_edits_btn = save_edits_btns[0]
-        self.assertEqual(save_edits_btn.cget("fg_color"), COLORS["success"])
+        save_buttons = [b for b in buttons if b.cget("text") == "Save"]
+        self.assertEqual(len(save_buttons), 1)
+        self.assertEqual(save_buttons[0].cget("fg_color"), COLORS["success"])
+        self.assertIsNotNone(self.app.transcription_progress)
 
         # User edits transcription and saves
         self.assertIsNotNone(self.app.transcription_editor)
@@ -1010,6 +1268,63 @@ class GuiIntuitionTests(unittest.TestCase):
         self.app.show_page("transcription")
         self.assertEqual(len(self.transcription_calls), 1)
 
+    def test_transcription_progress_tracks_completed_segments(self) -> None:
+        audio_path = Path(self.temp_dir.name) / "progress.wav"
+        audio_path.write_bytes(b"audio")
+        resolved = str(audio_path.resolve())
+        self.compilation.files.append(resolved)
+        self.app.show_page("transcription")
+        callbacks: dict[str, object] = {}
+
+        def capture_task(
+            _task,
+            _on_success,
+            _error_title,
+            _on_error=None,
+            on_progress=None,
+            _on_chunk=None,
+        ):
+            callbacks["progress"] = on_progress
+
+        self.app._run_ai_task = capture_task
+        self.app._generate_transcription(resolved)
+        progress = callbacks["progress"]
+        progress("Transcribing audio segment 1 of 4…")
+        self.assertEqual(self.app.transcription_progress_value, 0)
+        progress("Completed audio segment 1 of 4.")
+        self.assertEqual(self.app.transcription_progress_value, 0.25)
+        # Zero total in progress message must not raise ZeroDivisionError
+        progress("Completed audio segment 0 of 0.")
+        self.assertEqual(self.app.transcription_progress_value, 0.25)
+
+    def test_transcription_failure_and_compilation_switch_reset_progress(self) -> None:
+        audio_path = Path(self.temp_dir.name) / "fail.wav"
+        audio_path.write_bytes(b"audio")
+        resolved = str(audio_path.resolve())
+        self.compilation.files.append(resolved)
+        self.app.show_page("transcription")
+
+        def failing_transcribe(_path, on_progress=None, on_chunk=None, model_capacity="Auto"):
+            if on_progress:
+                on_progress("Completed audio segment 1 of 2.")
+            raise RuntimeError("transcription error")
+
+        with patch("summaraizer_app.transcribe_audio", side_effect=failing_transcribe), patch(
+            "summaraizer_app.messagebox.showerror"
+        ):
+            self.app._generate_transcription(resolved)
+
+        self.assertIsNone(self.app.transcription_progress_path)
+        self.assertEqual(self.app.transcription_progress_value, 0.0)
+
+        self.app.transcription_progress_path = resolved
+        self.app.transcription_progress_value = 0.5
+        other = Compilation.create("Other")
+        self.app.compilations.append(other)
+        self.app._set_active(other)
+        self.assertIsNone(self.app.transcription_progress_path)
+        self.assertEqual(self.app.transcription_progress_value, 0.0)
+
     def test_settings_control_summary_auto_run_and_generation_options(self) -> None:
         source = Path(self.temp_dir.name) / "settings.txt"
         source.write_text("Summary source.", encoding="utf-8")
@@ -1030,6 +1345,7 @@ class GuiIntuitionTests(unittest.TestCase):
                 model_capacity="Quality",
                 summary_length="Long",
                 auto_generate=False,
+                visited_pages=["home", "summary"],
             ),
         )
         self.app.show_page("settings")
@@ -1297,6 +1613,127 @@ class GuiIntuitionTests(unittest.TestCase):
             if button.cget("text") == "Retry"
         ]
         self.assertEqual(len(retry_buttons), 1)
+
+    def test_deep_dive_user_messages_can_be_edited_and_retried(self) -> None:
+        source = Path(self.temp_dir.name) / "chat.txt"
+        source.write_text("Compilation source.", encoding="utf-8")
+        self.compilation.files = [str(source.resolve())]
+        self.app.show_page("chat")
+        self.app.chat_entry.insert("1.0", "Original question")
+        self.app._send_chat_message()
+
+        self.app._edit_chat_message(0)
+        widgets = [self.app.page_container]
+        editors: list[ctk.CTkTextbox] = []
+        while widgets:
+            widget = widgets.pop()
+            if isinstance(widget, ctk.CTkTextbox) and widget is not self.app.chat_entry:
+                editors.append(widget)
+            widgets.extend(widget.winfo_children())
+        self.assertEqual(len(editors), 1)
+        editors[0].delete("1.0", "end")
+        editors[0].insert("1.0", "Updated question")
+        self.app._save_chat_message_edit(0, editors[0])
+
+        self.assertEqual(self.app.chat_messages[0], ("You", "Updated question"))
+        self.assertEqual(
+            self.app.chat_messages[1],
+            (
+                "Summaraizer",
+                "Question edited. Retry for an updated answer. Later replies may "
+                "reflect the earlier wording.",
+            ),
+        )
+        self.assertIn(1, self.app.retryable_chat_responses)
+
+    def test_deep_dive_chat_edit_edge_cases(self) -> None:
+        source = Path(self.temp_dir.name) / "chat.txt"
+        source.write_text("Compilation source.", encoding="utf-8")
+        self.compilation.files = [str(source.resolve())]
+        self.app.show_page("chat")
+        self.app.chat_entry.insert("1.0", "Original question")
+        self.app._send_chat_message()
+
+        # Out-of-range or bot message indices cannot be edited
+        self.app._edit_chat_message(1)
+        self.assertIsNone(self.app.chat_editing_index)
+        self.app._edit_chat_message(99)
+        self.assertIsNone(self.app.chat_editing_index)
+
+        # Editing is blocked while AI task is running
+        self.app.ai_task_running = True
+        with patch("summaraizer_app.messagebox.showinfo") as info:
+            self.app._edit_chat_message(0)
+        info.assert_called_once()
+        self.assertIsNone(self.app.chat_editing_index)
+        self.app.ai_task_running = False
+
+        # Start editing and verify sending a new message is blocked until edit finishes
+        self.app._edit_chat_message(0)
+        self.assertEqual(self.app.chat_editing_index, 0)
+        self.app.chat_entry.insert("1.0", "New message while editing")
+        self.app._send_chat_message()
+        self.assertEqual(len(self.app.chat_messages), 2)
+
+        # Empty edit is rejected
+        widgets = [self.app.page_container]
+        editors: list[ctk.CTkTextbox] = []
+        while widgets:
+            widget = widgets.pop()
+            if isinstance(widget, ctk.CTkTextbox) and widget is not self.app.chat_entry:
+                editors.append(widget)
+            widgets.extend(widget.winfo_children())
+        editors[0].delete("1.0", "end")
+        with patch("summaraizer_app.messagebox.showinfo") as info:
+            self.app._save_chat_message_edit(0, editors[0])
+        info.assert_called_once()
+        self.assertEqual(self.app.chat_messages[0], ("You", "Original question"))
+
+        # Cancel edit restores view without altering message
+        self.app._cancel_chat_message_edit()
+        self.assertIsNone(self.app.chat_editing_index)
+        self.assertEqual(self.app.chat_messages[0], ("You", "Original question"))
+
+        # Subsequent turns ignore the "Question edited..." placeholder in history
+        self.app._edit_chat_message(0)
+        widgets = [self.app.page_container]
+        editors = []
+        while widgets:
+            widget = widgets.pop()
+            if isinstance(widget, ctk.CTkTextbox) and widget is not self.app.chat_entry:
+                editors.append(widget)
+            widgets.extend(widget.winfo_children())
+        editors[0].delete("1.0", "end")
+        editors[0].insert("1.0", "Edited question")
+        self.app._save_chat_message_edit(0, editors[0])
+        self.app.chat_messages.extend([("You", "Follow-up"), ("Summaraizer", "Thinking…")])
+        self.assertEqual(self.app._chat_history_before(3), [])
+
+    def test_deep_dive_retry_enables_general_knowledge(self) -> None:
+        source = Path(self.temp_dir.name) / "chat.txt"
+        source.write_text("Compilation source.", encoding="utf-8")
+        self.compilation.files = [str(source.resolve())]
+        retry_options: list[bool] = []
+
+        def answer_question(
+            _question,
+            _context,
+            on_progress=None,
+            on_chunk=None,
+            history=None,
+            model_capacity="Auto",
+            allow_general_knowledge=False,
+        ):
+            retry_options.append(allow_general_knowledge)
+            return "Answer."
+
+        with patch("summaraizer_app.answer_question", new=answer_question):
+            self.app.show_page("chat")
+            self.app.chat_entry.insert("1.0", "A question?")
+            self.app._send_chat_message()
+            self.app._retry_chat_response(1)
+
+        self.assertEqual(retry_options, [False, True])
 
     def test_compilation_context_avoids_duplicate_saved_transcripts_and_disambiguates_names(self) -> None:
         audio_path = Path(self.temp_dir.name) / "meeting.mp3"
