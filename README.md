@@ -58,10 +58,10 @@ opens the file picker when clicked.
 
 Adding audio opens the transcription screen. Choose "Transcribe" to run Whisper
 locally, or enable automatic transcription in Settings to begin when opening
-the screen. The app shows model-loading status and a segment-based progress bar
-as recognized transcription appears in the editor. The result is directly
-editable, and "Save" writes a sibling file such as `recording-transcript.txt`.
-Cancel discards unsaved transcription changes.
+the screen. The app shows model-loading and segment progress as recognized
+transcription appears in the editor. The result is directly editable, and "Save
+Edits" writes a sibling file such as `recording-transcript.txt`. Cancel
+discards unsaved transcription changes.
 
 Only `.txt` and `.pdf` files, including saved transcripts, appear in summary
 generation. By default, the selected file's local summary starts generating
@@ -70,19 +70,16 @@ streaming into the editor. Automatic generation can be disabled in Settings;
 summaries can also be generated on demand. PDFs are read locally for their text
 content. During summary review, a split-screen format allows
 comparing the source document with the generated summary side by side.
-Summary Generation supports Short, Medium, and Long output, with Medium selected
-by default. Short preserves the existing concise paragraph of 4–5 short
-sentences, with a 200-token maximum and a 12,000-character source cap. Medium
-and Long request progressively more context and allow up to 400 and 800
-generated tokens, respectively; their source caps are 24,000 and 36,000
-characters.
+Summary Generation supports Short, Medium, and Long output. Short preserves the
+existing concise paragraph of 4–5 short sentences, with a 200-token maximum and
+a 12,000-character source cap. Medium and Long request progressively more
+context and allow up to 400 and 800 generated tokens, respectively; their
+source caps are 24,000 and 36,000 characters.
 The primary button advances with "Next File"; when reaching the final file in the
 compilation, the "Save" button is removed and the primary button turns into
 "Finalize" to aggregate and complete the compilation summary. Transcripts and
 summaries are editable before being saved. Deep Dive splits local file text and
 saved transcripts into passages, ranks them against each question with a local
 BM25 retriever, and sends the most relevant passages to the on-device language
-model. You can edit your own messages directly in the conversation. Responses
-stream into the conversation and use retrieved source material; Retry can also
-draw briefly on the model's general learned knowledge when the compilation does
-not contain an answer.
+model. Responses stream into the conversation and remain grounded in the
+retrieved source material.
